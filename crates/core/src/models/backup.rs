@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use super::{
-    Asset, AssetLifecycle, AssetScanSuppression, Collection, Entity, ExperienceEntry,
+    Asset, AssetLifecycle, AssetScanSuppression, Collection, CollectionItem, Entity, ExperienceEntry,
     ExperienceLink, ExternalReference, GameActivityRecord, Memory, Relation, SourceRoot, VaultInfo, VaultStats,
 };
 
@@ -25,6 +25,16 @@ pub struct VaultManifest {
     pub source_roots_count: usize,
     #[serde(default)]
     pub asset_suppressions_count: usize,
+    #[serde(default)]
+    pub collection_items_count: usize,
+    #[serde(default)]
+    pub game_activities_count: usize,
+    #[serde(default)]
+    pub covers_count: usize,
+    #[serde(default)]
+    pub achievement_schemas_count: usize,
+    #[serde(default)]
+    pub saves_count: usize,
     pub checksums: HashMap<String, String>,
 }
 
@@ -35,6 +45,8 @@ pub struct VaultExportDump {
     pub entities: Vec<Entity>,
     pub memories: Vec<Memory>,
     pub collections: Vec<Collection>,
+    #[serde(default)]
+    pub collection_items: Vec<CollectionItem>,
     pub relations: Vec<Relation>,
     pub external_references: Vec<ExternalReference>,
     #[serde(default)]
@@ -64,6 +76,8 @@ pub struct RestoreResult {
     pub restored_entities: usize,
     pub restored_memories: usize,
     pub restored_collections: usize,
+    #[serde(default)]
+    pub restored_collection_items: usize,
     pub restored_relations: usize,
     pub restored_external_references: usize,
     #[serde(default)]
@@ -72,6 +86,12 @@ pub struct RestoreResult {
     pub restored_source_roots: usize,
     #[serde(default)]
     pub restored_asset_suppressions: usize,
+    #[serde(default)]
+    pub restored_game_activities: usize,
+    #[serde(default)]
+    pub restored_covers: usize,
+    #[serde(default)]
+    pub restored_achievement_schemas: usize,
     pub duration_ms: u64,
 }
 

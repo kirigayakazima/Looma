@@ -199,6 +199,15 @@ pub enum TypeSpecificMetadata {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct PersistedAchievementUnlock {
+    pub api_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlock_time: Option<i64>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct GameSpecificMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<Vec<String>>,
@@ -214,6 +223,8 @@ pub struct GameSpecificMeta {
     pub executable_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlocked_achievements: Vec<PersistedAchievementUnlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

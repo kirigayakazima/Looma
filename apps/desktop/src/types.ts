@@ -158,6 +158,7 @@ export interface TimelineFilter {
 
 export interface VaultManifest {
   manifest_version: string;
+  schema_version?: number;
   created_at: string;
   vault_info: VaultInfo;
   stats: VaultStats;
@@ -166,6 +167,15 @@ export interface VaultManifest {
   memories_count: number;
   collections_count: number;
   relations_count: number;
+  external_references_count?: number;
+  experiences_count?: number;
+  source_roots_count?: number;
+  asset_suppressions_count?: number;
+  collection_items_count?: number;
+  game_activities_count?: number;
+  covers_count?: number;
+  achievement_schemas_count?: number;
+  saves_count?: number;
 }
 
 export interface BackupResult {
@@ -179,8 +189,32 @@ export interface RestoreResult {
   restored_entities: number;
   restored_memories: number;
   restored_collections: number;
+  restored_collection_items?: number;
   restored_relations: number;
+  restored_external_references?: number;
+  restored_experiences?: number;
+  restored_source_roots?: number;
+  restored_asset_suppressions?: number;
+  restored_game_activities?: number;
+  restored_covers?: number;
+  restored_achievement_schemas?: number;
   duration_ms: number;
+}
+
+export interface BackupArchiveEntry {
+  name: string;
+  path: string;
+  created_at: string;
+  manifest_version: string;
+  entities_count: number;
+  assets_count: number;
+  covers_count: number;
+  achievement_schemas_count: number;
+  saves_count: number;
+  game_activities_count: number;
+  collections_count: number;
+  collection_items_count: number;
+  size_bytes: number;
 }
 
 export interface VaultDoctorReport {

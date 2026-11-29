@@ -275,36 +275,146 @@ fn query_timeline(filter: Option<TimelineFilter>, state: State<'_, AppState>) ->
         .map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct BackupArchiveEntry {
+    name: String,
+    path: String,
+    created_at: String,
+    manifest_version: String,
+    entities_count: usize,
+    assets_count: usize,
+    covers_count: usize,
+    achievement_schemas_count: usize,
+    saves_count: usize,
+    game_activities_count: usize,
+    collections_count: usize,
+    collection_items_count: usize,
+    size_bytes: u64,
+}
+
+fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    if let Ok(entries) = std::fs::read_dir(path) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+            } else if p.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
 #[tauri::command]
 fn generate_manifest(state: State<'_, AppState>) -> Result<VaultManifest, String> {
     state.core.generate_manifest().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn export_backup(destination_dir: Option<String>, state: State<'_, AppState>) -> Result<BackupResult, String> {
-    let dest_path = if let Some(dir) = destination_dir {
-        PathBuf::from(dir)
-    } else {
-        resolve_default_vault_path().join("backups")
-    };
-    std::fs::create_dir_all(&dest_path).map_err(|e| e.to_string())?;
-    state.core.export_backup("desktop", &dest_path).map_err(|e| e.to_string())
+async fn export_backup(destination_dir: Option<String>, state: State<'_, AppState>) -> Result<BackupResult, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let dest_path = match destination_dir.and_then(|s| {
+            let trimmed = s.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        }) {
+            Some(dir) => PathBuf::from(dir),
+            None => core
+                .get_vault_info()
+                .map(|v| v.vault_path)
+                .unwrap_or_else(|_| resolve_default_vault_path())
+                .join("backups"),
+        };
+        std::fs::create_dir_all(&dest_path).map_err(|e| e.to_string())?;
+        core.export_backup("desktop", &dest_path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn restore_backup(backup_path: String, state: State<'_, AppState>) -> Result<RestoreResult, String> {
-    let p = PathBuf::from(backup_path);
-    state.core.restore_backup("desktop", &p).map_err(|e| e.to_string())
+async fn restore_backup(backup_path: String, state: State<'_, AppState>) -> Result<RestoreResult, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = PathBuf::from(backup_path);
+        core.restore_backup("desktop", &p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn doctor_inspect(state: State<'_, AppState>) -> Result<VaultDoctorReport, String> {
-    state.core.doctor_inspect().map_err(|e| e.to_string())
+async fn list_recent_backups(state: State<'_, AppState>) -> Result<Vec<BackupArchiveEntry>, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let backups_dir = core
+            .get_vault_info()
+            .map(|v| v.vault_path)
+            .unwrap_or_else(|_| resolve_default_vault_path())
+            .join("backups");
+        if !backups_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut entries_out = Vec::new();
+        let rd = std::fs::read_dir(&backups_dir).map_err(|e| e.to_string())?;
+        for entry in rd.flatten() {
+            let dir_path = entry.path();
+            if !dir_path.is_dir() {
+                continue;
+            }
+            let manifest_path = dir_path.join("manifest.json");
+            if !manifest_path.is_file() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_str::<VaultManifest>(&raw) else {
+                continue;
+            };
+            let size_bytes = dir_size_bytes(&dir_path);
+            entries_out.push(BackupArchiveEntry {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: dir_path.to_string_lossy().to_string(),
+                created_at: manifest.created_at.to_rfc3339(),
+                manifest_version: manifest.manifest_version,
+                entities_count: manifest.entities_count,
+                assets_count: manifest.assets_count,
+                covers_count: manifest.covers_count,
+                achievement_schemas_count: manifest.achievement_schemas_count,
+                saves_count: manifest.saves_count,
+                game_activities_count: manifest.game_activities_count,
+                collections_count: manifest.collections_count,
+                collection_items_count: manifest.collection_items_count,
+                size_bytes,
+            });
+        }
+        entries_out.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        entries_out.truncate(10);
+        Ok(entries_out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn doctor_cleanup_missing(state: State<'_, AppState>) -> Result<usize, String> {
-    state.core.doctor_cleanup_missing("desktop").map_err(|e| e.to_string())
+async fn doctor_inspect(state: State<'_, AppState>) -> Result<VaultDoctorReport, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.doctor_inspect().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn doctor_cleanup_missing(state: State<'_, AppState>) -> Result<usize, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.doctor_cleanup_missing("desktop").map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -1196,6 +1306,7 @@ pub fn run() {
             generate_manifest,
             export_backup,
             restore_backup,
+            list_recent_backups,
             doctor_inspect,
             doctor_cleanup_missing,
             get_smart_insights,

@@ -11,6 +11,93 @@ use looma_core::services::*;
 
 use crate::migration::run_migrations;
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn copy_file_with_checksum(src: &Path, dest: &Path) -> LoomaResult<String> {
+    let bytes = std::fs::read(src)
+        .map_err(|e| LoomaError::Vault(format!("Failed to read file for backup {:?}: {e}", src)))?;
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| LoomaError::Vault(format!("Failed to create backup dir {:?}: {e}", parent)))?;
+    }
+    std::fs::write(dest, &bytes)
+        .map_err(|e| LoomaError::Vault(format!("Failed to write backup file {:?}: {e}", dest)))?;
+    Ok(sha256_hex(&bytes))
+}
+
+fn copy_flat_dir_with_checksums(
+    src_dir: &Path,
+    dest_dir: &Path,
+    key_prefix: &str,
+    checksums: &mut std::collections::HashMap<String, String>,
+) -> LoomaResult<usize> {
+    if !src_dir.exists() || !src_dir.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| LoomaError::Vault(format!("Failed to create backup dir {:?}: {e}", dest_dir)))?;
+    let mut count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let file_name = entry.file_name();
+                let hash = copy_file_with_checksum(&path, &dest_dir.join(&file_name))?;
+                let rel_key = format!("{key_prefix}/{}", file_name.to_string_lossy());
+                checksums.insert(rel_key, hash);
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
+fn restore_flat_dir_with_checksums(
+    src_dir: &Path,
+    dest_dir: &Path,
+    key_prefix: &str,
+    checksums: &std::collections::HashMap<String, String>,
+    item_label: &str,
+) -> LoomaResult<usize> {
+    if !src_dir.exists() || !src_dir.is_dir() {
+        return Ok(0);
+    }
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| LoomaError::Vault(format!("Failed to create restore dir {:?}: {e}", dest_dir)))?;
+    let mut count = 0usize;
+    if let Ok(entries) = std::fs::read_dir(src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let file_name = entry.file_name();
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| LoomaError::Vault(format!("Failed to read backup {item_label}: {e}")))?;
+
+                let rel_key = format!("{key_prefix}/{}", file_name.to_string_lossy());
+                if let Some(expected_hash) = checksums.get(&rel_key) {
+                    let actual_hash = sha256_hex(&bytes);
+                    if !actual_hash.eq_ignore_ascii_case(expected_hash) {
+                        return Err(LoomaError::Validation(format!(
+                            "Checksum mismatch for backup {item_label} '{}': expected {}, found {}",
+                            rel_key, expected_hash, actual_hash
+                        )));
+                    }
+                }
+
+                std::fs::write(dest_dir.join(&file_name), &bytes)
+                    .map_err(|e| LoomaError::Vault(format!("Failed to write restored {item_label}: {e}")))?;
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 #[derive(Clone)]
 /// The unified SQLite database implementation for Looma.
 ///
@@ -1927,6 +2014,14 @@ impl BackupService for LoomaDb {
             .query_row("SELECT COUNT(*) FROM relations", [], |r| r.get(0))
             .map_err(|e| LoomaError::Database(e.to_string()))?;
 
+        let collection_items_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM collection_items", [], |r| r.get(0))
+            .map_err(|e| LoomaError::Database(e.to_string()))?;
+
+        let game_activities_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM game_activity_records", [], |r| r.get(0))
+            .map_err(|e| LoomaError::Database(e.to_string()))?;
+
         let schema_version: i64 = conn
             .query_row("SELECT COALESCE(MAX(version), 4) FROM _schema_migrations", [], |r| r.get(0))
             .map_err(|e| LoomaError::Database(e.to_string()))?;
@@ -1935,10 +2030,7 @@ impl BackupService for LoomaDb {
         if self.db_path.exists() {
             let bytes = std::fs::read(&self.db_path)
                 .map_err(|e| LoomaError::Vault(format!("Failed to read database file for checksum: {e}")))?;
-            use sha2::{Sha256, Digest};
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            checksums.insert("vault.db".to_string(), format!("{:x}", hasher.finalize()));
+            checksums.insert("vault.db".to_string(), sha256_hex(&bytes));
         }
 
         Ok(VaultManifest {
@@ -1956,6 +2048,11 @@ impl BackupService for LoomaDb {
             experiences_count,
             source_roots_count: roots.len(),
             asset_suppressions_count: suppressions.len(),
+            collection_items_count: collection_items_count as usize,
+            game_activities_count: game_activities_count as usize,
+            covers_count: 0,
+            achievement_schemas_count: 0,
+            saves_count: 0,
             checksums,
         })
     }
@@ -2054,14 +2151,49 @@ impl BackupService for LoomaDb {
             }
         }
 
+        let mut collection_items = Vec::new();
+        {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT collection_id, item_id, item_type, position, added_at FROM collection_items ORDER BY collection_id ASC, position ASC, added_at DESC")
+                .map_err(|e| LoomaError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let c_id: String = row.get(0)?;
+                    let i_id: String = row.get(1)?;
+                    let i_type: String = row.get(2)?;
+                    let pos: i32 = row.get(3)?;
+                    let added_str: String = row.get(4)?;
+                    Ok((c_id, i_id, i_type, pos, added_str))
+                })
+                .map_err(|e| LoomaError::Database(e.to_string()))?;
+            for r in rows {
+                let (collection_id, item_id, item_type, position, added_str) =
+                    r.map_err(|e| LoomaError::Database(e.to_string()))?;
+                let added_at = DateTime::parse_from_rfc3339(&added_str)
+                    .map(|d| d.with_timezone(&Utc))
+                    .unwrap_or_else(|_| Utc::now());
+                collection_items.push(CollectionItem {
+                    collection_id,
+                    item_id,
+                    item_type,
+                    position,
+                    added_at,
+                });
+            }
+        }
+
         let game_activities = self.list_all_game_activities()?;
+        manifest.collection_items_count = collection_items.len();
+        manifest.game_activities_count = game_activities.len();
 
         let dump = VaultExportDump {
             manifest: manifest.clone(),
             assets,
-            entities,
+            entities: entities.clone(),
             memories: memories.clone(),
             collections,
+            collection_items,
             relations,
             external_references,
             experiences,
@@ -2073,17 +2205,23 @@ impl BackupService for LoomaDb {
         };
         let dump_bytes = serde_json::to_vec_pretty(&dump)
             .map_err(LoomaError::Serialization)?;
-        
+
         // Compute checksum of vault_dump.json
-        {
-            use sha2::{Sha256, Digest};
-            let mut hasher = Sha256::new();
-            hasher.update(&dump_bytes);
-            manifest.checksums.insert("vault_dump.json".to_string(), format!("{:x}", hasher.finalize()));
-        }
+        manifest.checksums.insert("vault_dump.json".to_string(), sha256_hex(&dump_bytes));
 
         std::fs::write(backup_path.join("vault_dump.json"), &dump_bytes)
             .map_err(|e| LoomaError::Vault(format!("Failed to write vault_dump.json: {e}")))?;
+
+        // 2a. Copy checkpointed raw vault.db snapshot (for file-backed vaults)
+        if self.vault_path.as_os_str() != ":memory:" && self.db_path.exists() {
+            {
+                let conn = self.conn.lock();
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                    .map_err(|e| LoomaError::Database(format!("Failed to checkpoint WAL: {e}")))?;
+            }
+            let db_hash = copy_file_with_checksum(&self.db_path, &backup_path.join("vault.db"))?;
+            manifest.checksums.insert("vault.db".to_string(), db_hash);
+        }
 
         // 2b. Export managed media covers (if any) and record their checksums
         let covers_dir = if self.vault_path.as_os_str() == ":memory:" {
@@ -2091,33 +2229,61 @@ impl BackupService for LoomaDb {
         } else {
             self.vault_path.join(".looma").join("media").join("covers")
         };
-        if covers_dir.exists() && covers_dir.is_dir() {
-            let backup_covers_dir = backup_path.join("media").join("covers");
-            std::fs::create_dir_all(&backup_covers_dir)
-                .map_err(|e| LoomaError::Vault(format!("Failed to create backup covers dir: {e}")))?;
+        let covers_count = copy_flat_dir_with_checksums(
+            &covers_dir,
+            &backup_path.join("media").join("covers"),
+            "media/covers",
+            &mut manifest.checksums,
+        )?;
+        manifest.covers_count = covers_count;
 
-            if let Ok(entries) = std::fs::read_dir(&covers_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let file_name = entry.file_name();
-                        let bytes = std::fs::read(&path)
-                            .map_err(|e| LoomaError::Vault(format!("Failed to read cover for backup: {e}")))?;
+        // 2c. Export Steam achievement schemas cache (if any) and record checksums
+        let ach_cache_dir = if self.vault_path.as_os_str() == ":memory:" {
+            std::env::temp_dir().join("looma_test_cache").join("steam_achievements")
+        } else {
+            self.vault_path.join(".looma").join("cache").join("steam_achievements")
+        };
+        let achievement_schemas_count = copy_flat_dir_with_checksums(
+            &ach_cache_dir,
+            &backup_path.join("cache").join("steam_achievements"),
+            "cache/steam_achievements",
+            &mut manifest.checksums,
+        )?;
+        manifest.achievement_schemas_count = achievement_schemas_count;
 
-                        let dest_path = backup_covers_dir.join(&file_name);
-                        std::fs::write(&dest_path, &bytes)
-                            .map_err(|e| LoomaError::Vault(format!("Failed to write backup cover: {e}")))?;
-
-                        use sha2::{Sha256, Digest};
-                        let mut hasher = Sha256::new();
-                        hasher.update(&bytes);
-                        let hash = format!("{:x}", hasher.finalize());
-                        let rel_key = format!("media/covers/{}", file_name.to_string_lossy());
-                        manifest.checksums.insert(rel_key, hash);
+        // 2d. Export bound local PC save files referenced by GameSpecificMeta.save_path (<= 50 MB)
+        const MAX_SAVE_BACKUP_BYTES: u64 = 50 * 1024 * 1024;
+        let mut saves_count = 0usize;
+        for entity in &entities {
+            if let Some(TypeSpecificMetadata::Game(g)) =
+                entity.as_work_metadata().and_then(|m| m.type_metadata)
+            {
+                if let Some(ref sp) = g.save_path {
+                    let src_path = Path::new(sp.trim());
+                    if src_path.is_file() {
+                        if let Ok(meta) = std::fs::metadata(src_path) {
+                            if meta.len() <= MAX_SAVE_BACKUP_BYTES {
+                                if let Some(file_name) = src_path.file_name() {
+                                    let dest_path = backup_path
+                                        .join("saves")
+                                        .join(&entity.id)
+                                        .join(file_name);
+                                    let hash = copy_file_with_checksum(src_path, &dest_path)?;
+                                    let rel_key = format!(
+                                        "saves/{}/{}",
+                                        entity.id,
+                                        file_name.to_string_lossy()
+                                    );
+                                    manifest.checksums.insert(rel_key, hash);
+                                    saves_count += 1;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+        manifest.saves_count = saves_count;
 
         // 3. Write manifest.json with updated checksums
         let manifest_json = serde_json::to_string_pretty(&manifest)
@@ -2235,11 +2401,13 @@ impl BackupService for LoomaDb {
         let mut restored_entities = 0;
         let mut restored_memories = 0;
         let mut restored_collections = 0;
+        let mut restored_collection_items = 0;
         let mut restored_relations = 0;
         let mut restored_external_references = 0;
         let mut restored_experiences = 0;
         let mut restored_source_roots = 0;
         let mut restored_asset_suppressions = 0;
+        let mut restored_game_activities = 0;
 
         for asset in dump.assets {
             let kind_str = serde_json::to_string(&asset.kind).unwrap_or_default().trim_matches('"').to_string();
@@ -2351,6 +2519,25 @@ impl BackupService for LoomaDb {
                 ],
             ).map_err(|e| LoomaError::Database(e.to_string()))?;
             restored_collections += 1;
+        }
+
+        for item in dump.collection_items {
+            tx.execute(
+                "INSERT INTO collection_items (collection_id, item_id, item_type, position, added_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(collection_id, item_id) DO UPDATE SET
+                    item_type = excluded.item_type,
+                    position = excluded.position,
+                    added_at = excluded.added_at",
+                params![
+                    item.collection_id,
+                    item.item_id,
+                    item.item_type,
+                    item.position,
+                    item.added_at.to_rfc3339(),
+                ],
+            ).map_err(|e| LoomaError::Database(e.to_string()))?;
+            restored_collection_items += 1;
         }
 
         for relation in dump.relations {
@@ -2562,44 +2749,57 @@ impl BackupService for LoomaDb {
                     act.updated_at.to_rfc3339(),
                 ],
             ).map_err(|e| LoomaError::Database(e.to_string()))?;
+            restored_game_activities += 1;
         }
 
         // Restore and verify managed media covers
-        let backup_covers_dir = target_dir.join("media").join("covers");
-        if backup_covers_dir.exists() && backup_covers_dir.is_dir() {
-            let target_covers_dir = if self.vault_path.as_os_str() == ":memory:" {
-                std::env::temp_dir().join("looma_test_media").join("covers")
+        let target_covers_dir = if self.vault_path.as_os_str() == ":memory:" {
+            std::env::temp_dir().join("looma_test_media").join("covers")
+        } else {
+            self.vault_path.join(".looma").join("media").join("covers")
+        };
+        let restored_covers = restore_flat_dir_with_checksums(
+            &target_dir.join("media").join("covers"),
+            &target_covers_dir,
+            "media/covers",
+            &manifest.checksums,
+            "cover",
+        )?;
+
+        // Restore and verify cached Steam achievement schemas
+        let target_cache_dir = if self.vault_path.as_os_str() == ":memory:" {
+            std::env::temp_dir().join("looma_test_cache").join("steam_achievements")
+        } else {
+            self.vault_path.join(".looma").join("cache").join("steam_achievements")
+        };
+        let restored_achievement_schemas = restore_flat_dir_with_checksums(
+            &target_dir.join("cache").join("steam_achievements"),
+            &target_cache_dir,
+            "cache/steam_achievements",
+            &manifest.checksums,
+            "achievement schema",
+        )?;
+
+        // Restore verified local save files safely into .looma/restored_saves/<work_id>/
+        let backup_saves_dir = target_dir.join("saves");
+        if backup_saves_dir.exists() && backup_saves_dir.is_dir() {
+            let target_saves_root = if self.vault_path.as_os_str() == ":memory:" {
+                std::env::temp_dir().join("looma_test_restored_saves")
             } else {
-                self.vault_path.join(".looma").join("media").join("covers")
+                self.vault_path.join(".looma").join("restored_saves")
             };
-            std::fs::create_dir_all(&target_covers_dir)
-                .map_err(|e| LoomaError::Vault(format!("Failed to create managed covers dir: {e}")))?;
-
-            if let Ok(entries) = std::fs::read_dir(&backup_covers_dir) {
+            if let Ok(entries) = std::fs::read_dir(&backup_saves_dir) {
                 for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.is_file() {
-                        let file_name = entry.file_name();
-                        let bytes = std::fs::read(&path)
-                            .map_err(|e| LoomaError::Vault(format!("Failed to read backup cover: {e}")))?;
-
-                        let rel_key = format!("media/covers/{}", file_name.to_string_lossy());
-                        if let Some(expected_hash) = manifest.checksums.get(&rel_key) {
-                            use sha2::{Sha256, Digest};
-                            let mut hasher = Sha256::new();
-                            hasher.update(&bytes);
-                            let actual_hash = format!("{:x}", hasher.finalize());
-                            if actual_hash != *expected_hash {
-                                return Err(LoomaError::Validation(format!(
-                                    "Checksum mismatch for backup cover '{}': expected {}, found {}",
-                                    rel_key, expected_hash, actual_hash
-                                )));
-                            }
-                        }
-
-                        let target_path = target_covers_dir.join(&file_name);
-                        std::fs::write(&target_path, &bytes)
-                            .map_err(|e| LoomaError::Vault(format!("Failed to write restored cover: {e}")))?;
+                    let sub_path = entry.path();
+                    if sub_path.is_dir() {
+                        let work_id = entry.file_name();
+                        restore_flat_dir_with_checksums(
+                            &sub_path,
+                            &target_saves_root.join(&work_id),
+                            &format!("saves/{}", work_id.to_string_lossy()),
+                            &manifest.checksums,
+                            "save",
+                        )?;
                     }
                 }
             }
@@ -2615,11 +2815,15 @@ impl BackupService for LoomaDb {
             restored_entities,
             restored_memories,
             restored_collections,
+            restored_collection_items,
             restored_relations,
             restored_external_references,
             restored_experiences,
             restored_source_roots,
             restored_asset_suppressions,
+            restored_game_activities,
+            restored_covers,
+            restored_achievement_schemas,
             duration_ms,
         })
     }
@@ -2644,7 +2848,25 @@ impl BackupService for LoomaDb {
 
         for asset in assets {
             if let Some(ref p) = asset.path {
-                if Path::new(p).exists() {
+                let raw_path = Path::new(p);
+                let resolved_exists = if raw_path.is_absolute() {
+                    raw_path.exists()
+                } else {
+                    let norm = p.replace('\\', "/");
+                    let vault_rel = if self.vault_path.as_os_str() == ":memory:" {
+                        if let Some(rel) = norm.strip_prefix(".looma/media/") {
+                            std::env::temp_dir().join("looma_test_media").join(rel)
+                        } else if let Some(rel) = norm.strip_prefix(".looma/cache/") {
+                            std::env::temp_dir().join("looma_test_cache").join(rel)
+                        } else {
+                            self.vault_path.join(raw_path)
+                        }
+                    } else {
+                        self.vault_path.join(raw_path)
+                    };
+                    vault_rel.exists() || raw_path.exists()
+                };
+                if resolved_exists {
                     active_assets += 1;
                     continue;
                 }

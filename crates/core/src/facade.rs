@@ -3368,6 +3368,19 @@ impl LoomaCore {
             if g_keep.save_path.is_none() {
                 g_keep.save_path = g_drop.save_path;
             }
+            if !g_drop.unlocked_achievements.is_empty() {
+                let drop_live: Vec<UnlockedAchievement> = g_drop
+                    .unlocked_achievements
+                    .into_iter()
+                    .map(|p| UnlockedAchievement {
+                        api_name: p.api_name,
+                        unlock_time: p.unlock_time,
+                        source: p.source,
+                    })
+                    .collect();
+                g_keep.unlocked_achievements =
+                    Self::merge_persisted_achievements(&g_keep.unlocked_achievements, &drop_live);
+            }
             self.update_work_type_metadata(actor, keep_id, Some(TypeSpecificMetadata::Game(g_keep)))?;
         }
 
@@ -4448,6 +4461,17 @@ impl LoomaCore {
         let mut skipped = 0usize;
         let now = Utc::now();
 
+        let needs_emu_scan = items
+            .iter()
+            .any(|it| !matches!(it.action, SwitchImportAction::Skip) && !it.appid.trim().is_empty());
+        let mut emu_by_appid: std::collections::HashMap<String, Vec<UnlockedAchievement>> =
+            std::collections::HashMap::new();
+        if needs_emu_scan {
+            for emu in scan_offline_steam_emulators() {
+                emu_by_appid.entry(emu.appid).or_default().extend(emu.achievements);
+            }
+        }
+
         for item in items {
             let (work_id, mut entity) = match &item.action {
                 SwitchImportAction::Skip => {
@@ -4490,6 +4514,12 @@ impl LoomaCore {
             if let Some(ref sp) = item.save_path {
                 if !sp.trim().is_empty() {
                     game_meta.save_path = Some(sp.trim().to_string());
+                }
+            }
+            if let Some(live_achs) = emu_by_appid.get(item.appid.trim()) {
+                if !live_achs.is_empty() {
+                    game_meta.unlocked_achievements =
+                        Self::merge_persisted_achievements(&game_meta.unlocked_achievements, live_achs);
                 }
             }
             entity = self.update_work_type_metadata(actor, &work_id, Some(TypeSpecificMetadata::Game(game_meta)))?;
@@ -4741,6 +4771,48 @@ impl LoomaCore {
         Ok(record)
     }
 
+    fn merge_persisted_achievements(
+        existing: &[PersistedAchievementUnlock],
+        live: &[UnlockedAchievement],
+    ) -> Vec<PersistedAchievementUnlock> {
+        let mut by_api: std::collections::BTreeMap<String, PersistedAchievementUnlock> =
+            std::collections::BTreeMap::new();
+        for item in existing {
+            if item.api_name.trim().is_empty() {
+                continue;
+            }
+            by_api.insert(item.api_name.clone(), item.clone());
+        }
+        for item in live {
+            if item.api_name.trim().is_empty() {
+                continue;
+            }
+            by_api
+                .entry(item.api_name.clone())
+                .and_modify(|cur| {
+                    cur.unlock_time = match (cur.unlock_time, item.unlock_time) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    if cur.source.trim().is_empty() && !item.source.trim().is_empty() {
+                        cur.source = item.source.clone();
+                    }
+                })
+                .or_insert_with(|| PersistedAchievementUnlock {
+                    api_name: item.api_name.clone(),
+                    unlock_time: item.unlock_time,
+                    source: item.source.clone(),
+                });
+        }
+        let mut merged: Vec<PersistedAchievementUnlock> = by_api.into_values().collect();
+        merged.sort_by(|a, b| {
+            b.unlock_time
+                .cmp(&a.unlock_time)
+                .then_with(|| a.api_name.cmp(&b.api_name))
+        });
+        merged
+    }
+
     pub fn get_work_achievements(
         &self,
         work_id: &str,
@@ -4755,18 +4827,56 @@ impl LoomaCore {
         let cache_dir = self.steam_achievement_cache_dir()?;
         let schema = get_or_fetch_steam_schema(&cache_dir, &appid, allow_network);
 
+        let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(existing)) => existing,
+            _ => GameSpecificMeta::default(),
+        };
+
         let emu_entry = scan_offline_steam_emulators()
             .into_iter()
             .find(|e| e.appid == appid);
 
-        let unlocked = emu_entry
+        let live_unlocked = emu_entry
             .as_ref()
             .map(|e| e.achievements.clone())
             .unwrap_or_default();
-        let sources = emu_entry
+        let mut sources = emu_entry
             .as_ref()
             .map(|e| e.emulators.clone())
             .unwrap_or_default();
+
+        let merged_persisted =
+            Self::merge_persisted_achievements(&game_meta.unlocked_achievements, &live_unlocked);
+        if merged_persisted != game_meta.unlocked_achievements && !live_unlocked.is_empty() {
+            game_meta.unlocked_achievements = merged_persisted.clone();
+            if game_meta.steam_appid.is_none() {
+                game_meta.steam_appid = Some(appid.clone());
+            }
+            let _ = self.update_work_type_metadata(
+                "system",
+                work_id,
+                Some(TypeSpecificMetadata::Game(game_meta)),
+            );
+        }
+
+        let unlocked: Vec<UnlockedAchievement> = merged_persisted
+            .into_iter()
+            .map(|p| UnlockedAchievement {
+                api_name: p.api_name,
+                unlock_time: p.unlock_time,
+                source: if p.source.trim().is_empty() {
+                    "vault_backup".to_string()
+                } else {
+                    p.source
+                },
+            })
+            .collect();
+
+        for u in &unlocked {
+            if !u.source.trim().is_empty() && !sources.contains(&u.source) {
+                sources.push(u.source.clone());
+            }
+        }
 
         if schema.is_none() && unlocked.is_empty() {
             return Ok(None);
@@ -4804,6 +4914,30 @@ impl LoomaCore {
         let Some(entity) = self.find_work_by_steam_appid(appid)? else {
             return Ok(None);
         };
+        let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(existing)) => existing,
+            _ => GameSpecificMeta::default(),
+        };
+        let live_unlocked = scan_offline_steam_emulators()
+            .into_iter()
+            .find(|e| e.appid == appid)
+            .map(|e| e.achievements)
+            .unwrap_or_default();
+        let merged_persisted =
+            Self::merge_persisted_achievements(&game_meta.unlocked_achievements, &live_unlocked);
+        let effective_unlocked_count = unlocked_count.max(merged_persisted.len());
+        let entity = if (merged_persisted != game_meta.unlocked_achievements && !live_unlocked.is_empty())
+            || game_meta.steam_appid.as_deref() != Some(appid)
+        {
+            game_meta.unlocked_achievements = merged_persisted;
+            if game_meta.steam_appid.is_none() {
+                game_meta.steam_appid = Some(appid.to_string());
+            }
+            self.update_work_type_metadata(actor, &entity.id, Some(TypeSpecificMetadata::Game(game_meta)))?
+        } else {
+            entity
+        };
+
         let now = Utc::now();
         let existing = self.get_game_activity("pc_emu", "offline_emu", appid)?;
         let (rec_id, peak_seen, first_played) = match existing {
@@ -4818,9 +4952,14 @@ impl LoomaCore {
             .map(|t| t.to_string())
             .unwrap_or_else(|| "?".to_string());
         let label = if emu_sources.is_empty() {
-            format!("离线成就 {}/{}", unlocked_count, total_str)
+            format!("离线成就 {}/{}", effective_unlocked_count, total_str)
         } else {
-            format!("离线成就 {}/{} ({})", unlocked_count, total_str, emu_sources.join("+"))
+            format!(
+                "离线成就 {}/{} ({})",
+                effective_unlocked_count,
+                total_str,
+                emu_sources.join("+")
+            )
         };
 
         self.upsert_game_activity(&GameActivityRecord {
@@ -4849,7 +4988,7 @@ impl LoomaCore {
             let _ = self.update_work_progress(
                 actor,
                 &entity.id,
-                unlocked_count as f64,
+                effective_unlocked_count as f64,
                 Some(ProgressPositionType::Custom("achievement".to_string())),
                 total_count.map(|t| t as f64),
                 Some("成就".to_string()),

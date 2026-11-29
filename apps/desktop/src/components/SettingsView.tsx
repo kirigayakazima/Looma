@@ -1,5 +1,12 @@
 import React, { useState, useEffect } from 'react';
-import { VaultInfo, BackupResult, RestoreResult, VaultDoctorReport, ThumbnailCacheStats } from '../types';
+import {
+  VaultInfo,
+  BackupResult,
+  RestoreResult,
+  VaultDoctorReport,
+  ThumbnailCacheStats,
+  BackupArchiveEntry,
+} from '../types';
 import {
   ShieldCheck,
   HardDrive,
@@ -20,6 +27,8 @@ import {
   Image as ImageIcon,
   RefreshCw,
   Trash2,
+  ExternalLink,
+  Clock,
 } from 'lucide-react';
 import { useI18n, Locale } from '../i18n';
 import { useTheme, Theme } from '../theme';
@@ -37,9 +46,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
   // Backup & Restore states
   const [isExporting, setIsExporting] = useState(false);
   const [backupResult, setBackupResult] = useState<BackupResult | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const [recentBackups, setRecentBackups] = useState<BackupArchiveEntry[]>([]);
+  const [loadingBackups, setLoadingBackups] = useState(false);
 
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoreResult, setRestoreResult] = useState<RestoreResult | null>(null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   // Doctor states
   const [isCheckingDoctor, setIsCheckingDoctor] = useState(false);
@@ -65,8 +78,19 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
     if (stats) setCacheStats(stats);
   };
 
+  const loadRecentBackups = async () => {
+    setLoadingBackups(true);
+    try {
+      const list = await safeInvoke<BackupArchiveEntry[]>('list_recent_backups');
+      if (list) setRecentBackups(list);
+    } finally {
+      setLoadingBackups(false);
+    }
+  };
+
   useEffect(() => {
     loadCacheStats();
+    loadRecentBackups();
   }, []);
 
   const handleClearCache = async () => {
@@ -90,46 +114,89 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
     { code: 'system', label: t.settings.themeSystem, icon: Monitor },
   ];
 
-  // Handle Export Backup
-  const handleExportBackup = async () => {
+  // Handle Quick Backup to default backups folder
+  const handleQuickBackup = async () => {
     setIsExporting(true);
     setBackupResult(null);
+    setBackupError(null);
     try {
-      // Allow user to select destination folder, or default
-      const chosenDir = await safeInvoke<string | null>('pick_folder');
-      const res = await safeInvoke<BackupResult>('export_backup', {
-        destinationDir: chosenDir || undefined,
+      const res = await invoke<BackupResult>('export_backup', {
+        destinationDir: undefined,
       });
-      if (res) {
-        setBackupResult(res);
-      }
+      setBackupResult(res);
+      await loadRecentBackups();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsExporting(false);
     }
   };
 
-  // Handle Restore Backup
-  const handleRestoreBackup = async () => {
-    const chosenDir = await safeInvoke<string | null>('pick_folder');
+  // Handle Custom Folder Export Backup (cancelling folder picker aborts cleanly)
+  const handleCustomBackup = async () => {
+    setBackupError(null);
+    let chosenDir: string | null = null;
+    try {
+      chosenDir = await invoke<string | null>('pick_folder');
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+      return;
+    }
     if (!chosenDir) return;
 
+    setIsExporting(true);
+    setBackupResult(null);
+    try {
+      const res = await invoke<BackupResult>('export_backup', {
+        destinationDir: chosenDir,
+      });
+      setBackupResult(res);
+      await loadRecentBackups();
+    } catch (err) {
+      setBackupError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
+  // Restore from a chosen path (picker or recent snapshot)
+  const handleRestoreFromPath = async (targetPath: string) => {
     if (!window.confirm(t.settings.restoreConfirm)) return;
 
     setIsRestoring(true);
     setRestoreResult(null);
+    setRestoreError(null);
     try {
-      const res = await safeInvoke<RestoreResult>('restore_backup', {
-        backupPath: chosenDir,
+      const res = await invoke<RestoreResult>('restore_backup', {
+        backupPath: targetPath,
       });
-      if (res) {
-        setRestoreResult(res);
-        if (onRefresh) {
-          await onRefresh();
-        }
+      setRestoreResult(res);
+      if (onRefresh) {
+        await onRefresh();
       }
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsRestoring(false);
     }
+  };
+
+  // Handle Restore Backup via folder picker
+  const handleRestoreBackup = async () => {
+    setRestoreError(null);
+    let chosenDir: string | null = null;
+    try {
+      chosenDir = await invoke<string | null>('pick_folder');
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (!chosenDir) return;
+    await handleRestoreFromPath(chosenDir);
+  };
+
+  const handleOpenPath = async (targetPath: string) => {
+    await safeInvoke('open_in_file_manager', { path: targetPath });
   };
 
   // Handle Doctor Inspection
@@ -189,35 +256,83 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
             {t.settings.backupDesc}
           </p>
 
-          <div className="pt-1">
+          <div className="p-3 rounded-lg bg-neutral-950/70 border border-neutral-800/80 text-[11px] text-neutral-400 space-y-1.5">
+            <div className="text-neutral-300 font-medium">完整迁移覆盖范围（含 SHA-256 校验）：</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1 text-neutral-400">
+              <div>• 作品库、别名、评分、进度、Steam AppID 与已解锁成就清单</div>
+              <div>• 精选集与条目映射 (`collections` + `collection_items`)</div>
+              <div>• Switch / PC 游玩时长与活动记录 (`game_activity_records`)</div>
+              <div>• 托管高清封面 (`media/covers`) 与成就定义缓存 (`cache/steam_achievements`)</div>
+              <div>• 已绑定本地存档文件 (`saves/`, ≤50MB/文件) 与完整 `vault.db` 快照</div>
+              <div>• 记忆手记 (JSON + Markdown)、感想评价与关联关系网</div>
+            </div>
+          </div>
+
+          <div className="pt-1 flex flex-wrap items-center gap-2.5">
             <button
-              onClick={handleExportBackup}
+              onClick={handleQuickBackup}
               disabled={isExporting}
               className="flex items-center space-x-2 px-3.5 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white text-xs font-medium shadow-sm transition-colors"
             >
               <Archive className="w-3.5 h-3.5" />
-              <span>{isExporting ? t.settings.exporting : t.settings.exportBackupBtn}</span>
+              <span>{isExporting ? t.settings.exporting : '一键快速备份（默认目录）'}</span>
+            </button>
+            <button
+              onClick={handleCustomBackup}
+              disabled={isExporting}
+              className="flex items-center space-x-2 px-3.5 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-750 disabled:opacity-50 text-neutral-200 text-xs font-medium border border-neutral-700 transition-colors"
+            >
+              <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+              <span>{t.settings.exportBackupBtn}（自定义目录）</span>
             </button>
           </div>
 
+          {backupError && (
+            <div className="p-3 rounded-lg bg-rose-950/30 border border-rose-500/40 text-xs text-rose-300 flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="break-all">备份失败：{backupError}</span>
+            </div>
+          )}
+
           {backupResult && (
             <div className="mt-3 p-3.5 rounded-lg bg-neutral-950 border border-amber-500/30 text-xs space-y-2">
-              <div className="flex items-center space-x-1.5 text-amber-400 font-medium">
-                <Check className="w-4 h-4 text-emerald-400" />
-                <span>{t.settings.exportSuccess}</span>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center space-x-1.5 text-amber-400 font-medium">
+                  <Check className="w-4 h-4 text-emerald-400" />
+                  <span>{t.settings.exportSuccess}</span>
+                </div>
+                <button
+                  onClick={() => handleOpenPath(backupResult.backup_path)}
+                  className="flex items-center space-x-1 px-2 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[11px] transition-colors"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>打开目录</span>
+                </button>
               </div>
               <p className="font-mono text-[11px] text-neutral-300 bg-neutral-900 p-2 rounded break-all select-text">
                 {backupResult.backup_path}
               </p>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-neutral-400 pt-1">
                 <div>
-                  资产清单: <span className="text-neutral-200 font-mono">{backupResult.manifest.assets_count}</span>
+                  实体作品: <span className="text-neutral-200 font-mono">{backupResult.manifest.entities_count}</span>
                 </div>
                 <div>
-                  实体概念: <span className="text-neutral-200 font-mono">{backupResult.manifest.entities_count}</span>
+                  托管封面: <span className="text-neutral-200 font-mono">{backupResult.manifest.covers_count ?? 0}</span>
                 </div>
                 <div>
-                  记忆手记: <span className="text-neutral-200 font-mono">{backupResult.manifest.memories_count}</span>
+                  成就定义: <span className="text-neutral-200 font-mono">{backupResult.manifest.achievement_schemas_count ?? 0}</span>
+                </div>
+                <div>
+                  游玩记录: <span className="text-neutral-200 font-mono">{backupResult.manifest.game_activities_count ?? 0}</span>
+                </div>
+                <div>
+                  精选集/条目: <span className="text-neutral-200 font-mono">{backupResult.manifest.collections_count} / {backupResult.manifest.collection_items_count ?? 0}</span>
+                </div>
+                <div>
+                  本地存档: <span className="text-neutral-200 font-mono">{backupResult.manifest.saves_count ?? 0}</span>
+                </div>
+                <div>
+                  资产/手记: <span className="text-neutral-200 font-mono">{backupResult.manifest.assets_count} / {backupResult.manifest.memories_count}</span>
                 </div>
                 <div>
                   耗时: <span className="text-neutral-200 font-mono">{backupResult.duration_ms} ms</span>
@@ -225,6 +340,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
               </div>
             </div>
           )}
+
+          {/* Recent Backup Snapshots */}
+          <div className="pt-2 border-t border-neutral-800/80 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center space-x-1.5 text-neutral-300 font-medium">
+                <Clock className="w-3.5 h-3.5 text-amber-400" />
+                <span>最近默认备份快照 ({recentBackups.length})</span>
+              </div>
+              <button
+                onClick={loadRecentBackups}
+                disabled={loadingBackups}
+                className="flex items-center space-x-1 px-2 py-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 text-[11px] transition-colors"
+              >
+                <RefreshCw className={`w-3 h-3 ${loadingBackups ? 'animate-spin' : ''}`} />
+                <span>刷新</span>
+              </button>
+            </div>
+
+            {recentBackups.length === 0 ? (
+              <div className="text-[11px] text-neutral-500 py-1">
+                默认目录暂无备份快照，点击上方“一键快速备份”即可创建完整快照。
+              </div>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                {recentBackups.map((snap) => (
+                  <div
+                    key={snap.path}
+                    className="p-2.5 rounded-lg bg-neutral-950/80 border border-neutral-800 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-mono text-neutral-200 truncate">{snap.name}</div>
+                      <div className="text-neutral-400 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span>时间: {new Date(snap.created_at).toLocaleString()}</span>
+                        <span>大小: {formatBytes(snap.size_bytes)}</span>
+                        <span>实体: {snap.entities_count}</span>
+                        <span>封面: {snap.covers_count}</span>
+                        <span>成就定义: {snap.achievement_schemas_count}</span>
+                        <span>存档: {snap.saves_count}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center space-x-1.5 shrink-0">
+                      <button
+                        onClick={() => handleOpenPath(snap.path)}
+                        className="px-2 py-1 rounded bg-neutral-800 hover:bg-neutral-700 text-neutral-300 transition-colors"
+                      >
+                        打开目录
+                      </button>
+                      <button
+                        onClick={() => handleRestoreFromPath(snap.path)}
+                        disabled={isRestoring}
+                        className="px-2 py-1 rounded bg-sky-600/20 hover:bg-sky-600/30 border border-sky-500/40 text-sky-300 transition-colors disabled:opacity-50"
+                      >
+                        恢复
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Restore Vault Section */}
@@ -234,7 +409,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
             <span>{t.settings.restoreTitle}</span>
           </div>
           <p className="text-xs text-neutral-400 leading-relaxed">
-            {t.settings.restoreDesc}
+            {t.settings.restoreDesc}（本地备份的存档文件将安全提取至 Vault 内的 <code className="font-mono text-neutral-300">.looma/restored_saves/</code> 目录，不会直接覆盖系统游戏目录）
           </p>
 
           <div className="pt-1">
@@ -248,6 +423,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
             </button>
           </div>
 
+          {restoreError && (
+            <div className="p-3 rounded-lg bg-rose-950/30 border border-rose-500/40 text-xs text-rose-300 flex items-center space-x-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span className="break-all">恢复失败：{restoreError}</span>
+            </div>
+          )}
+
           {restoreResult && (
             <div className="mt-3 p-3.5 rounded-lg bg-neutral-950 border border-sky-500/30 text-xs space-y-1.5">
               <div className="flex items-center space-x-1.5 text-sky-400 font-medium">
@@ -256,10 +438,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ vaultInfo, onRefresh
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] text-neutral-400">
                 <div>
-                  恢复资产: <span className="text-neutral-200 font-mono">{restoreResult.restored_assets}</span>
+                  恢复实体: <span className="text-neutral-200 font-mono">{restoreResult.restored_entities}</span>
                 </div>
                 <div>
-                  恢复实体: <span className="text-neutral-200 font-mono">{restoreResult.restored_entities}</span>
+                  恢复封面: <span className="text-neutral-200 font-mono">{restoreResult.restored_covers ?? 0}</span>
+                </div>
+                <div>
+                  成就定义: <span className="text-neutral-200 font-mono">{restoreResult.restored_achievement_schemas ?? 0}</span>
+                </div>
+                <div>
+                  游玩记录: <span className="text-neutral-200 font-mono">{restoreResult.restored_game_activities ?? 0}</span>
+                </div>
+                <div>
+                  精选集/条目: <span className="text-neutral-200 font-mono">{restoreResult.restored_collections} / {restoreResult.restored_collection_items ?? 0}</span>
+                </div>
+                <div>
+                  恢复资产: <span className="text-neutral-200 font-mono">{restoreResult.restored_assets}</span>
                 </div>
                 <div>
                   恢复手记: <span className="text-neutral-200 font-mono">{restoreResult.restored_memories}</span>
