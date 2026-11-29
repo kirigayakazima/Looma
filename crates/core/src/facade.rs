@@ -1319,9 +1319,108 @@ impl LoomaCore {
         hits
     }
 
-    fn search_bangumi_covers(agent: &ureq::Agent, query: &str) -> Vec<(String, String, String)> {
+    pub(crate) fn parse_hikarinagi_search_hits(val: &serde_json::Value) -> Vec<(String, String, String, String)> {
+        let mut raw_items: Vec<&serde_json::Value> = Vec::new();
+        if let Some(arr) = val.pointer("/list/items").and_then(|v| v.as_array()) {
+            raw_items.extend(arr.iter());
+        } else if let Some(groups) = val.pointer("/data/groups").and_then(|v| v.as_array()) {
+            for grp in groups {
+                if grp.get("type").and_then(|v| v.as_str()) == Some("manga") {
+                    if let Some(arr) = grp.get("items").and_then(|v| v.as_array()) {
+                        raw_items.extend(arr.iter());
+                    }
+                }
+            }
+        }
+
+        let mut hits = Vec::new();
+        for item in raw_items.into_iter().take(10) {
+            if let Some(t) = item.get("type").and_then(|v| v.as_str()) {
+                if t != "manga" {
+                    continue;
+                }
+            }
+            let id = match item.get("id") {
+                Some(v) if v.is_u64() => v.as_u64().map(|n| n.to_string()),
+                Some(v) if v.is_i64() => v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()),
+                Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                None => None,
+            };
+            let Some(id_str) = id else { continue };
+            let title = item
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let subtitle = item
+                .get("subtitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let raw_src = item
+                .pointer("/cover/src")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if raw_src.is_empty() {
+                continue;
+            }
+            let cover_url = if raw_src.starts_with("http://") {
+                raw_src.replacen("http://", "https://", 1)
+            } else if raw_src.starts_with("https://") {
+                raw_src.to_string()
+            } else {
+                format!(
+                    "https://imagesp.yurari.moe/{}?w=600&q=86&f=jpeg",
+                    raw_src.trim_start_matches('/')
+                )
+            };
+            hits.push((id_str, title, subtitle, cover_url));
+        }
+        hits
+    }
+
+    fn search_hikarinagi_manga_covers(
+        agent: &ureq::Agent,
+        query: &str,
+    ) -> Vec<(String, String, String, String)> {
         let encoded = Self::percent_encode(query);
-        let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded}?type=4");
+        let typed_url = format!("https://www.hikarinagi.org/api/pages/search?q={encoded}&types=manga");
+        if let Ok(resp) = agent
+            .get(&typed_url)
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .call()
+        {
+            if resp.status() == 200 {
+                if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
+                    let hits = Self::parse_hikarinagi_search_hits(&val);
+                    if !hits.is_empty() {
+                        return hits;
+                    }
+                }
+            }
+        }
+
+        let instant_url = format!("https://www.hikarinagi.org/api/v3/search/instant?q={encoded}");
+        if let Ok(resp) = agent
+            .get(&instant_url)
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .call()
+        {
+            if resp.status() == 200 {
+                if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
+                    return Self::parse_hikarinagi_search_hits(&val);
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn search_bangumi_covers(agent: &ureq::Agent, query: &str, subject_type: u8) -> Vec<(String, String, String)> {
+        let encoded = Self::percent_encode(query);
+        let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded}?type={subject_type}");
         let Ok(resp) = agent
             .get(&bgm_url)
             .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
@@ -1504,6 +1603,8 @@ impl LoomaCore {
             "nlib"
         } else if url.contains("steam") {
             "steam"
+        } else if url.contains("yurari.moe") || url.contains("hikarinagi.org") {
+            "hikarinagi"
         } else if url.contains("bgm.tv") {
             "bangumi"
         } else if url.contains("vndb.org") {
@@ -1588,20 +1689,26 @@ impl LoomaCore {
         let agent = crate::http::external_agent(6);
 
         let explicit_term = search_term.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let work_type = work
+            .as_work_metadata()
+            .map(|m| m.work_type)
+            .unwrap_or(WorkType::Game);
 
-        // 1. Check if term is a 16-hex Nintendo Switch Title ID (`01...`) or work has Switch activities
+        // 1. Check if term is a 16-hex Nintendo Switch Title ID (`01...`) or Game work has Switch activities
         let mut tids = Vec::new();
         if let Some(t) = explicit_term {
             if t.len() == 16 && t.chars().all(|c| c.is_ascii_hexdigit()) {
                 tids.push(t.to_uppercase());
             }
         }
-        let activities = self.list_game_activities_for_work(work_id).unwrap_or_default();
-        for act in &activities {
-            if act.provider == "switch_nx" {
-                let upper = act.external_id.to_uppercase();
-                if upper.len() == 16 && upper.starts_with("01") && !tids.contains(&upper) {
-                    tids.push(upper);
+        if matches!(work_type, WorkType::Game) {
+            let activities = self.list_game_activities_for_work(work_id).unwrap_or_default();
+            for act in &activities {
+                if act.provider == "switch_nx" {
+                    let upper = act.external_id.to_uppercase();
+                    if upper.len() == 16 && upper.starts_with("01") && !tids.contains(&upper) {
+                        tids.push(upper);
+                    }
                 }
             }
         }
@@ -1642,17 +1749,19 @@ impl LoomaCore {
                 appids.push(t.to_string());
             }
         }
-        if let Some(resolved_id) = self.resolve_work_steam_appid(work) {
-            if !appids.contains(&resolved_id) {
-                appids.push(resolved_id);
+        if matches!(work_type, WorkType::Game) {
+            if let Some(resolved_id) = self.resolve_work_steam_appid(work) {
+                if !appids.contains(&resolved_id) {
+                    appids.push(resolved_id);
+                }
             }
-        }
-        for r in &summary.external_references {
-            if r.provider == "steam" || r.url.contains("store.steampowered.com/app/") {
-                if let Some(part) = r.url.split("/app/").nth(1) {
-                    if let Some(id_str) = part.split('/').next() {
-                        if id_str.chars().all(|c| c.is_ascii_digit()) && !appids.contains(&id_str.to_string()) {
-                            appids.push(id_str.to_string());
+            for r in &summary.external_references {
+                if r.provider == "steam" || r.url.contains("store.steampowered.com/app/") {
+                    if let Some(part) = r.url.split("/app/").nth(1) {
+                        if let Some(id_str) = part.split('/').next() {
+                            if id_str.chars().all(|c| c.is_ascii_digit()) && !appids.contains(&id_str.to_string()) {
+                                appids.push(id_str.to_string());
+                            }
                         }
                     }
                 }
@@ -1689,69 +1798,152 @@ impl LoomaCore {
             });
 
         if query_text.chars().count() >= 2 && !query_text.chars().all(|c| c.is_ascii_hexdigit()) {
-            for (id, name, tiny) in Self::search_steam_store(&agent, &query_text) {
-                let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
-                if !candidates.iter().any(|c| c.image_url == capsule_url) {
-                    candidates.push(CoverCandidate {
-                        provider: "steam".to_string(),
-                        title: name.clone(),
-                        image_url: capsule_url,
-                        aspect_ratio: "2:3".to_string(),
-                        description: Some(format!("Steam 600×900 海报 | AppID: {id}")),
-                    });
+            if matches!(work_type, WorkType::Manga) {
+                for (id, title, subtitle, cover_url) in
+                    Self::search_hikarinagi_manga_covers(&agent, &query_text)
+                {
+                    if !candidates.iter().any(|c| c.image_url == cover_url) {
+                        let desc = if subtitle.is_empty() {
+                            format!("Hikarinagi 漫画库 | ID: {id}")
+                        } else {
+                            format!("Hikarinagi 漫画库 | {subtitle} (ID: {id})")
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "hikarinagi".to_string(),
+                            title,
+                            image_url: cover_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
                 }
-                if let Some(tiny_url) = tiny {
-                    if !candidates.iter().any(|c| c.image_url == tiny_url) {
+
+                for (orig_name, name_cn, secure_url) in
+                    Self::search_bangumi_covers(&agent, &query_text, 1)
+                {
+                    if !candidates.iter().any(|c| c.image_url == secure_url) {
+                        let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
+                        let desc = if !orig_name.is_empty() && orig_name != display {
+                            format!("Bangumi 漫画/书籍库 | 原名: {orig_name}")
+                        } else {
+                            "Bangumi 官方漫画/书籍库".to_string()
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "bangumi".to_string(),
+                            title: display,
+                            image_url: secure_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
+                }
+            } else if matches!(work_type, WorkType::Book | WorkType::Novel) {
+                for (orig_name, name_cn, secure_url) in
+                    Self::search_bangumi_covers(&agent, &query_text, 1)
+                {
+                    if !candidates.iter().any(|c| c.image_url == secure_url) {
+                        let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
+                        let desc = if !orig_name.is_empty() && orig_name != display {
+                            format!("Bangumi 书籍库 | 原名: {orig_name}")
+                        } else {
+                            "Bangumi 官方书籍库".to_string()
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "bangumi".to_string(),
+                            title: display,
+                            image_url: secure_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
+                }
+            } else if matches!(work_type, WorkType::Anime) {
+                for (orig_name, name_cn, secure_url) in
+                    Self::search_bangumi_covers(&agent, &query_text, 2)
+                {
+                    if !candidates.iter().any(|c| c.image_url == secure_url) {
+                        let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
+                        let desc = if !orig_name.is_empty() && orig_name != display {
+                            format!("Bangumi 动画库 | 原名: {orig_name}")
+                        } else {
+                            "Bangumi 官方动画库".to_string()
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "bangumi".to_string(),
+                            title: display,
+                            image_url: secure_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
+                }
+            } else {
+                for (id, name, tiny) in Self::search_steam_store(&agent, &query_text) {
+                    let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
+                    if !candidates.iter().any(|c| c.image_url == capsule_url) {
                         candidates.push(CoverCandidate {
                             provider: "steam".to_string(),
-                            title: format!("{name} (横版封面)"),
-                            image_url: tiny_url,
-                            aspect_ratio: "landscape".to_string(),
-                            description: Some(format!("Steam 商店海报 | AppID: {id}")),
+                            title: name.clone(),
+                            image_url: capsule_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(format!("Steam 600×900 海报 | AppID: {id}")),
+                        });
+                    }
+                    if let Some(tiny_url) = tiny {
+                        if !candidates.iter().any(|c| c.image_url == tiny_url) {
+                            candidates.push(CoverCandidate {
+                                provider: "steam".to_string(),
+                                title: format!("{name} (横版封面)"),
+                                image_url: tiny_url,
+                                aspect_ratio: "landscape".to_string(),
+                                description: Some(format!("Steam 商店海报 | AppID: {id}")),
+                            });
+                        }
+                    }
+                }
+
+                for (orig_name, name_cn, secure_url) in
+                    Self::search_bangumi_covers(&agent, &query_text, 4)
+                {
+                    if !candidates.iter().any(|c| c.image_url == secure_url) {
+                        let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
+                        let desc = if !orig_name.is_empty() && orig_name != display {
+                            format!("Bangumi 官方库 | 原名: {orig_name}")
+                        } else {
+                            "Bangumi 官方全平台库".to_string()
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "bangumi".to_string(),
+                            title: display,
+                            image_url: secure_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
+                }
+
+                for (title, alt_title, vndb_url) in Self::search_vndb_covers(&agent, &query_text) {
+                    if !candidates.iter().any(|c| c.image_url == vndb_url) {
+                        let display = if !alt_title.is_empty() { alt_title.clone() } else { title.clone() };
+                        let desc = if !title.is_empty() && title != display {
+                            format!("VNDB 视觉小说库 | {title}")
+                        } else {
+                            "VNDB 视觉小说库".to_string()
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "vndb".to_string(),
+                            title: display,
+                            image_url: vndb_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
                         });
                     }
                 }
             }
-
-            for (orig_name, name_cn, secure_url) in Self::search_bangumi_covers(&agent, &query_text) {
-                if !candidates.iter().any(|c| c.image_url == secure_url) {
-                    let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
-                    let desc = if !orig_name.is_empty() && orig_name != display {
-                        format!("Bangumi 官方库 | 原名: {orig_name}")
-                    } else {
-                        "Bangumi 官方全平台库".to_string()
-                    };
-                    candidates.push(CoverCandidate {
-                        provider: "bangumi".to_string(),
-                        title: display,
-                        image_url: secure_url,
-                        aspect_ratio: "2:3".to_string(),
-                        description: Some(desc),
-                    });
-                }
-            }
-
-            for (title, alt_title, vndb_url) in Self::search_vndb_covers(&agent, &query_text) {
-                if !candidates.iter().any(|c| c.image_url == vndb_url) {
-                    let display = if !alt_title.is_empty() { alt_title.clone() } else { title.clone() };
-                    let desc = if !title.is_empty() && title != display {
-                        format!("VNDB 视觉小说库 | {title}")
-                    } else {
-                        "VNDB 视觉小说库".to_string()
-                    };
-                    candidates.push(CoverCandidate {
-                        provider: "vndb".to_string(),
-                        title: display,
-                        image_url: vndb_url,
-                        aspect_ratio: "2:3".to_string(),
-                        description: Some(desc),
-                    });
-                }
-            }
         }
 
-        // 4. AI-assisted fallback if no candidates found and AI service is online
-        if candidates.is_empty() {
+        // 4. AI-assisted fallback if no candidates found for Game works and AI service is online
+        if candidates.is_empty() && matches!(work_type, WorkType::Game) {
             let ai_status = self.check_ai_service_status(None, None);
             if ai_status.online {
                 if let Ok(analysis) = self.analyze_game_with_ai(&work.title, None, None, None) {
@@ -1899,7 +2091,7 @@ impl LoomaCore {
 
         // 5. Bangumi official game search with strict relevance check
         for q in &queries {
-            for (b_name, b_cn, b_url) in Self::search_bangumi_covers(agent, q) {
+            for (b_name, b_cn, b_url) in Self::search_bangumi_covers(agent, q, 4) {
                 if !Self::titles_reasonably_match(q, &[b_name.as_str(), b_cn.as_str()]) {
                     continue;
                 }
@@ -1965,7 +2157,7 @@ impl LoomaCore {
                             return Some(format!("{} (VNDB -> {})", work.title, analysis.canonical_title));
                         }
                     }
-                    for (_b_name, _b_cn, b_url) in Self::search_bangumi_covers(agent, term) {
+                    for (_b_name, _b_cn, b_url) in Self::search_bangumi_covers(agent, term, 4) {
                         if self
                             .download_and_set_work_cover_with_agent(agent, actor, &work.id, &b_url, false, Some(save_lock))
                             .is_ok()
@@ -5702,5 +5894,64 @@ mod cover_matching_tests {
             LoomaCore::strip_tilde_and_edition_suffix("仙剑奇侠传Classic98"),
             "仙剑奇侠传"
         );
+    }
+
+    #[test]
+    fn test_parse_hikarinagi_search_hits() {
+        let sample = serde_json::json!({
+            "mode": "typed",
+            "list": {
+                "items": [
+                    {
+                        "type": "manga",
+                        "id": 44,
+                        "title": "迷宫饭",
+                        "subtitle": "已完结 2015",
+                        "cover": {
+                            "src": "images/3f5c7e0b-48cb-4f93-9f59-71b42f86d43a.webp"
+                        }
+                    },
+                    {
+                        "type": "galgame",
+                        "id": 999,
+                        "title": "Ignore Non Manga",
+                        "cover": { "src": "images/x.webp" }
+                    }
+                ]
+            }
+        });
+        let hits = LoomaCore::parse_hikarinagi_search_hits(&sample);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "44");
+        assert_eq!(hits[0].1, "迷宫饭");
+        assert_eq!(hits[0].2, "已完结 2015");
+        assert_eq!(
+            hits[0].3,
+            "https://imagesp.yurari.moe/images/3f5c7e0b-48cb-4f93-9f59-71b42f86d43a.webp?w=600&q=86&f=jpeg"
+        );
+
+        let instant_sample = serde_json::json!({
+            "success": true,
+            "data": {
+                "groups": [
+                    {
+                        "type": "manga",
+                        "items": [
+                            {
+                                "type": "manga",
+                                "id": 6200,
+                                "title": "怪兽8号",
+                                "subtitle": "已完结 2020",
+                                "cover": { "src": "https://imagesp.yurari.moe/images/test.webp" }
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
+        let instant_hits = LoomaCore::parse_hikarinagi_search_hits(&instant_sample);
+        assert_eq!(instant_hits.len(), 1);
+        assert_eq!(instant_hits[0].0, "6200");
+        assert_eq!(instant_hits[0].3, "https://imagesp.yurari.moe/images/test.webp");
     }
 }

@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 import { Entity, Asset, WorkType, RecordStatus } from '../types';
 import { WorkDetailDrawer } from './WorkDetailDrawer';
+import { CoverImage } from './CoverImage';
 
 interface WorksViewProps {
   assets: Asset[];
@@ -38,6 +39,7 @@ export const WorksView: React.FC<WorksViewProps> = ({
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [visibleCount, setVisibleCount] = useState(60);
 
   // Active work detail drawer
   const [activeWorkId, setActiveWorkId] = useState<string | null>(null);
@@ -82,6 +84,10 @@ export const WorksView: React.FC<WorksViewProps> = ({
   useEffect(() => {
     loadWorks();
   }, [loadWorks]);
+
+  useEffect(() => {
+    setVisibleCount(60);
+  }, [typeFilter, statusFilter, searchQuery]);
 
   // Quick Stepper (+1 / -1)
   const handleStepProgress = async (work: Entity, delta: number, e?: React.MouseEvent) => {
@@ -158,6 +164,11 @@ export const WorksView: React.FC<WorksViewProps> = ({
       return titleMatch || origMatch || descMatch || aliasMatch;
     });
   }, [works, searchQuery]);
+
+  const visibleWorks = useMemo(
+    () => filteredWorks.slice(0, visibleCount),
+    [filteredWorks, visibleCount]
+  );
 
   // Icons by type
   const getTypeIcon = (type: string) => {
@@ -351,8 +362,9 @@ export const WorksView: React.FC<WorksViewProps> = ({
           </p>
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredWorks.map((work) => {
+          {visibleWorks.map((work) => {
             const meta = work.properties?.work as any;
             const progress = meta?.progress;
             const pos = progress?.position ?? 0;
@@ -368,7 +380,7 @@ export const WorksView: React.FC<WorksViewProps> = ({
               >
                 <div>
                   {/* Top Badges */}
-                  <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center justify-between gap-2 mb-3">
                     <div className="flex items-center space-x-1.5">
                       {getTypeIcon(work.entity_type)}
                       <span className="text-xs font-medium text-neutral-300">
@@ -378,65 +390,76 @@ export const WorksView: React.FC<WorksViewProps> = ({
                     {getStatusBadge(meta?.status || 'planned')}
                   </div>
 
-                  {/* Title & Native Title */}
-                  <h4 className="text-sm font-semibold text-neutral-100 group-hover:text-indigo-400 transition-colors line-clamp-1">
-                    {work.title}
-                  </h4>
-                  {meta?.original_title && (
-                    <p className="text-xs text-neutral-500 line-clamp-1 mt-0.5">
-                      {meta.original_title}
-                    </p>
-                  )}
-                  {meta?.aliases && meta.aliases.length > 0 && (
-                    <div className="flex flex-wrap gap-1 mt-1">
-                      {meta.aliases.slice(0, 2).map((alias: string, i: number) => (
-                        <span key={i} className="text-[10px] px-1.5 py-0.2 rounded bg-neutral-800 text-neutral-400 border border-neutral-700/50">
-                          {alias}
-                        </span>
-                      ))}
-                      {meta.aliases.length > 2 && (
-                        <span className="text-[10px] text-neutral-500">
-                          +{meta.aliases.length - 2}
-                        </span>
+                  {/* Cover + Primary Info */}
+                  <div className="flex items-start gap-3">
+                    <CoverImage
+                      assetId={meta?.cover_asset_id}
+                      title={work.title}
+                      workType={work.entity_type}
+                      className="w-20 h-28 rounded-lg shrink-0 border border-neutral-800/80"
+                    />
+                    <div className="min-w-0 flex-1">
+                      {/* Title & Native Title */}
+                      <h4 className="text-sm font-semibold text-neutral-100 group-hover:text-indigo-400 transition-colors line-clamp-2">
+                        {work.title}
+                      </h4>
+                      {meta?.original_title && (
+                        <p className="text-xs text-neutral-500 line-clamp-1 mt-0.5">
+                          {meta.original_title}
+                        </p>
                       )}
-                    </div>
-                  )}
+                      {meta?.aliases && meta.aliases.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-1">
+                          {meta.aliases.slice(0, 2).map((alias: string, i: number) => (
+                            <span key={i} className="text-[10px] px-1.5 py-0.2 rounded bg-neutral-800 text-neutral-400 border border-neutral-700/50 max-w-full truncate">
+                              {alias}
+                            </span>
+                          ))}
+                          {meta.aliases.length > 2 && (
+                            <span className="text-[10px] text-neutral-500">
+                              +{meta.aliases.length - 2}
+                            </span>
+                          )}
+                        </div>
+                      )}
 
-                  {work.description && (
-                    <p className="text-xs text-neutral-400 line-clamp-2 mt-2 leading-relaxed">
-                      {work.description}
-                    </p>
-                  )}
-                  {/* Type-specific metadata tags */}
-                  {meta?.type_metadata && (
-                    <div className="flex flex-wrap gap-1 mt-2">
-                      {meta.type_metadata.studio && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                          {meta.type_metadata.studio}
-                        </span>
+                      {work.description && (
+                        <p className="text-xs text-neutral-400 line-clamp-2 mt-1.5 leading-relaxed">
+                          {work.description}
+                        </p>
                       )}
-                      {meta.type_metadata.season && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">
-                          {meta.type_metadata.season}
-                        </span>
-                      )}
-                      {meta.type_metadata.author && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
-                          作者: {meta.type_metadata.author}
-                        </span>
-                      )}
-                      {meta.type_metadata.director && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20">
-                          导演: {meta.type_metadata.director}
-                        </span>
-                      )}
-                      {meta.type_metadata.isbn && (
-                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20 font-mono">
-                          ISBN: {meta.type_metadata.isbn}
-                        </span>
+                      {/* Type-specific metadata tags */}
+                      {meta?.type_metadata && (
+                        <div className="flex flex-wrap gap-1 mt-2">
+                          {meta.type_metadata.studio && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">
+                              {meta.type_metadata.studio}
+                            </span>
+                          )}
+                          {meta.type_metadata.season && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-purple-500/10 text-purple-300 border border-purple-500/20">
+                              {meta.type_metadata.season}
+                            </span>
+                          )}
+                          {meta.type_metadata.author && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20">
+                              作者: {meta.type_metadata.author}
+                            </span>
+                          )}
+                          {meta.type_metadata.director && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/10 text-rose-300 border border-rose-500/20">
+                              导演: {meta.type_metadata.director}
+                            </span>
+                          )}
+                          {meta.type_metadata.isbn && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 border border-sky-500/20 font-mono">
+                              ISBN: {meta.type_metadata.isbn}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
-                  )}
+                  </div>
                 </div>
 
                 {/* Progress Stepper & Bar */}
@@ -489,6 +512,17 @@ export const WorksView: React.FC<WorksViewProps> = ({
             );
           })}
         </div>
+        {visibleWorks.length < filteredWorks.length && (
+          <div className="flex justify-center pt-2">
+            <button
+              onClick={() => setVisibleCount((prev) => prev + 60)}
+              className="px-4 py-2 rounded-lg bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-xs text-neutral-300 font-medium transition-colors"
+            >
+              加载更多（已显示 {visibleWorks.length} / {filteredWorks.length}）
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {/* Unified Work Detail Drawer */}

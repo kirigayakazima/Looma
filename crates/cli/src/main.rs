@@ -341,6 +341,13 @@ enum WorkCommands {
         #[arg(long, help = "Save file path")]
         save: Option<String>,
     },
+    #[command(about = "Import enriched manga records from a JSON file")]
+    ImportMangaJson {
+        #[arg(help = "Path to enriched manga JSON file")]
+        file: PathBuf,
+        #[arg(long, help = "Preview import actions without modifying the vault")]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -961,6 +968,257 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let final_save = save.or(existing.save_path);
                 let updated = core.update_work_pc_config("cli", &id, final_appid, final_exe, final_save)?;
                 println!("Updated PC config for {} ({})", updated.id, updated.title);
+            }
+            WorkCommands::ImportMangaJson { file, dry_run } => {
+                #[derive(serde::Deserialize)]
+                struct MangaImportExtRef {
+                    provider: String,
+                    title: String,
+                    url: String,
+                    #[serde(default)]
+                    description: Option<String>,
+                    #[serde(default)]
+                    is_primary: bool,
+                }
+                fn default_manga_status() -> String {
+                    "planned".to_string()
+                }
+                #[derive(serde::Deserialize)]
+                struct MangaImportRecord {
+                    title: String,
+                    #[serde(default)]
+                    original_title: Option<String>,
+                    #[serde(default)]
+                    aliases: Vec<String>,
+                    #[serde(default = "default_manga_status")]
+                    status: String,
+                    #[serde(default)]
+                    description: Option<String>,
+                    #[serde(default)]
+                    progress_position: Option<f64>,
+                    #[serde(default)]
+                    progress_unit: Option<String>,
+                    #[serde(default)]
+                    progress_total: Option<f64>,
+                    #[serde(default)]
+                    author: Option<String>,
+                    #[serde(default)]
+                    magazine: Option<String>,
+                    #[serde(default)]
+                    total_chapters: Option<u32>,
+                    #[serde(default)]
+                    total_volumes: Option<u32>,
+                    #[serde(default)]
+                    external_refs: Vec<MangaImportExtRef>,
+                    #[serde(default)]
+                    cover_file: Option<String>,
+                }
+
+                let raw = std::fs::read_to_string(&file)?;
+                let records: Vec<MangaImportRecord> = serde_json::from_str(&raw)?;
+                let existing_manga = core.list_works(Some("manga"), None)?;
+                let mut existing_keys = std::collections::HashSet::new();
+                let mut existing_manga_ids = std::collections::HashSet::new();
+                for w in &existing_manga {
+                    existing_manga_ids.insert(w.id.clone());
+                    existing_keys.insert(w.title.trim().to_lowercase());
+                    if let Some(meta) = w.as_work_metadata() {
+                        for al in &meta.aliases {
+                            let t = al.trim().to_lowercase();
+                            if !t.is_empty() {
+                                existing_keys.insert(t);
+                            }
+                        }
+                    }
+                }
+                let mut existing_hikari_urls = std::collections::HashSet::new();
+                for r in core.list_external_references(None)? {
+                    if r.provider == "hikarinagi"
+                        && r.entity_id
+                            .as_ref()
+                            .map_or(false, |eid| existing_manga_ids.contains(eid))
+                    {
+                        existing_hikari_urls.insert(r.url.trim().to_string());
+                    }
+                }
+
+                let mut created = 0usize;
+                let mut skipped = 0usize;
+                let mut covers_attached = 0usize;
+                let mut external_refs_added = 0usize;
+                let mut errors = 0usize;
+
+                for rec in &records {
+                    let title_trimmed = rec.title.trim();
+                    if title_trimmed.is_empty() {
+                        skipped += 1;
+                        continue;
+                    }
+                    let title_key = title_trimmed.to_lowercase();
+                    let hikari_hit = rec.external_refs.iter().any(|r| {
+                        r.provider == "hikarinagi" && existing_hikari_urls.contains(r.url.trim())
+                    });
+                    if existing_keys.contains(&title_key) || hikari_hit {
+                        skipped += 1;
+                        continue;
+                    }
+
+                    if dry_run {
+                        created += 1;
+                        external_refs_added += rec.external_refs.len();
+                        if rec.cover_file.as_ref().map_or(false, |p| std::path::Path::new(p).is_file()) {
+                            covers_attached += 1;
+                        }
+                        continue;
+                    }
+
+                    let status_enum = RecordStatus::parse(&rec.status);
+                    let orig_clean = rec
+                        .original_title
+                        .as_ref()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let desc_clean = rec
+                        .description
+                        .as_ref()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+
+                    let entity = match core.create_work(
+                        "cli",
+                        title_trimmed,
+                        WorkType::Manga,
+                        status_enum,
+                        orig_clean,
+                        desc_clean,
+                    ) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            eprintln!("WARN create_work failed for '{}': {}", title_trimmed, e);
+                            errors += 1;
+                            continue;
+                        }
+                    };
+                    created += 1;
+                    existing_keys.insert(title_key);
+
+                    let mut clean_aliases = Vec::new();
+                    for al in &rec.aliases {
+                        let t = al.trim().to_string();
+                        if !t.is_empty()
+                            && !t.eq_ignore_ascii_case(title_trimmed)
+                            && !clean_aliases.iter().any(|x: &String| x.eq_ignore_ascii_case(&t))
+                        {
+                            clean_aliases.push(t);
+                        }
+                    }
+                    if !clean_aliases.is_empty() {
+                        if let Err(e) = core.update_work_aliases("cli", &entity.id, clean_aliases) {
+                            eprintln!("WARN update_work_aliases failed for '{}': {}", title_trimmed, e);
+                            errors += 1;
+                        }
+                    }
+
+                    if rec.author.is_some()
+                        || rec.magazine.is_some()
+                        || rec.total_chapters.is_some()
+                        || rec.total_volumes.is_some()
+                    {
+                        let meta = TypeSpecificMetadata::Manga(MangaSpecificMeta {
+                            author: rec.author.clone(),
+                            magazine: rec.magazine.clone(),
+                            total_chapters: rec.total_chapters,
+                            total_volumes: rec.total_volumes,
+                        });
+                        if let Err(e) = core.update_work_type_metadata("cli", &entity.id, Some(meta)) {
+                            eprintln!("WARN update_work_type_metadata failed for '{}': {}", title_trimmed, e);
+                            errors += 1;
+                        }
+                    }
+
+                    if rec.progress_position.is_some() || rec.progress_total.is_some() {
+                        let unit = rec.progress_unit.clone().unwrap_or_else(|| "话".to_string());
+                        let pos_type = if unit == "卷" {
+                            ProgressPositionType::Custom("volume".to_string())
+                        } else {
+                            ProgressPositionType::Chapter
+                        };
+                        let pos = rec.progress_position.unwrap_or(0.0);
+                        if let Err(e) = core.update_work_progress(
+                            "cli",
+                            &entity.id,
+                            pos,
+                            Some(pos_type),
+                            rec.progress_total,
+                            Some(unit),
+                        ) {
+                            eprintln!("WARN update_work_progress failed for '{}': {}", title_trimmed, e);
+                            errors += 1;
+                        }
+                    }
+
+                    let mut primary_ref_id: Option<String> = None;
+                    let mut first_ref_id: Option<String> = None;
+                    for er in &rec.external_refs {
+                        let ref_id = format!("ref_{}", &uuid::Uuid::new_v4().to_string()[..8]);
+                        let now = Utc::now();
+                        let ext_ref = ExternalReference {
+                            id: ref_id.clone(),
+                            entity_id: Some(entity.id.clone()),
+                            provider: er.provider.clone(),
+                            title: er.title.clone(),
+                            url: er.url.clone(),
+                            description: er.description.clone(),
+                            metadata: json!({}),
+                            created_at: now,
+                            updated_at: now,
+                        };
+                        match core.create_external_reference("cli", &ext_ref) {
+                            Ok(()) => {
+                                external_refs_added += 1;
+                                if first_ref_id.is_none() {
+                                    first_ref_id = Some(ref_id.clone());
+                                }
+                                if er.is_primary && primary_ref_id.is_none() {
+                                    primary_ref_id = Some(ref_id);
+                                }
+                                if er.provider == "hikarinagi" {
+                                    existing_hikari_urls.insert(er.url.trim().to_string());
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("WARN create_external_reference failed for '{}': {}", title_trimmed, e);
+                                errors += 1;
+                            }
+                        }
+                    }
+                    if let Some(pid) = primary_ref_id.or(first_ref_id) {
+                        let _ = core.set_primary_external_reference("cli", &entity.id, &pid);
+                    }
+
+                    if let Some(ref cover_path_str) = rec.cover_file {
+                        let cp = std::path::Path::new(cover_path_str);
+                        if cp.is_file() {
+                            match core.set_work_cover_from_file("cli", &entity.id, cp, false) {
+                                Ok(_) => covers_attached += 1,
+                                Err(e) => {
+                                    eprintln!("WARN cover attach failed for '{}' ({}): {}", title_trimmed, cover_path_str, e);
+                                    errors += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                println!(
+                    "ImportMangaJson ({}) summary: created={}, skipped={}, covers_attached={}, external_refs_added={}, errors={}",
+                    if dry_run { "DRY-RUN" } else { "COMMIT" },
+                    created,
+                    skipped,
+                    covers_attached,
+                    external_refs_added,
+                    errors
+                );
             }
         },
 

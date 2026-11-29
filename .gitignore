@@ -38,3 +38,6 @@ Thumbs.db
 
 # Local Switch debugging dumps & NRO binaries
 ref-log/
+
+# Local personal comic reference markdown
+cmoic-ref/
