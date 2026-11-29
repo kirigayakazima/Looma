@@ -61,6 +61,12 @@ body {
   color: rgb(var(--color-neutral-100));
 }
 
+html.toast-overlay-root,
+body.toast-overlay-body {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 /* Custom scrollbar styling for both light and dark mode */
 ::-webkit-scrollbar {
   width: 6px;

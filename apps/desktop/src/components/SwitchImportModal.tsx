@@ -76,8 +76,6 @@ export const SwitchImportModal: React.FC<SwitchImportModalProps> = ({
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
-
   // 1. Pick and preview JSON file
   const handleSelectFile = async () => {
     setErrorMsg(null);
@@ -233,6 +231,8 @@ export const SwitchImportModal: React.FC<SwitchImportModalProps> = ({
       setSubmitting(false);
     }
   };
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in">
@@ -444,7 +444,7 @@ export const SwitchImportModal: React.FC<SwitchImportModalProps> = ({
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
                               <span className="font-mono font-bold text-emerald-400">
-                                {g.playtime_hours.toFixed(1)} h
+                                {(g.playtime_hours ?? 0).toFixed(1)} h
                               </span>
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap font-mono text-neutral-400">

@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   Gamepad2,
   Plus,
@@ -18,6 +19,14 @@ import {
   RefreshCw,
   FolderSearch,
   AlertCircle,
+  Clock3,
+  Layers,
+  ArrowUpDown,
+  Monitor,
+  Play,
+  Bell,
+  BellOff,
+  Trophy,
 } from 'lucide-react';
 import {
   Entity,
@@ -25,9 +34,26 @@ import {
   RecordStatus,
   GameCandidate,
   AutoMatchResult,
+  AutoMatchProgress,
+  GameActivityRecord,
+  ActivePlaySession,
+  PcSessionEvent,
+  AchievementToastPayload,
 } from '../types';
+import {
+  PRESET_GAME_PLATFORMS,
+  UNCLASSIFIED_PLATFORM,
+  GameActivitySummary,
+  formatPlaytimeCompact,
+  getPlatformBadgeClass,
+  normalizePlatform,
+  orderPlatforms,
+  resolveGamePlatforms,
+  summarizeGameActivities,
+} from '../utils/gamePlatforms';
 import { WorkDetailDrawer } from './WorkDetailDrawer';
 import { SwitchImportModal } from './SwitchImportModal';
+import { PcOfflineSyncModal } from './PcOfflineSyncModal';
 import { CoverImage } from './CoverImage';
 import { AiStatusBadge } from './AiStatusBadge';
 
@@ -40,14 +66,17 @@ export const GamesView: React.FC<GamesViewProps> = ({
   assets,
   onRefreshAll,
 }) => {
-  // Game entities (Work where work_type = 'game')
+  // Game entities (Work where work_type = 'game') & synced activities
   const [games, setGames] = useState<Entity[]>([]);
+  const [allActivities, setAllActivities] = useState<GameActivityRecord[]>([]);
   const [loading, setLoading] = useState(false);
 
-  // Filters
+  // Filters & sorting
+  const [platformFilter, setPlatformFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [driveFilter, setDriveFilter] = useState<string>('all');
-  const [presenceFilter, setPresenceFilter] = useState<'all' | 'with_local' | 'web_only'>('all');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'with_local' | 'with_activity'>('all');
+  const [sortBy, setSortBy] = useState<'default' | 'playtime_desc' | 'last_played_desc' | 'title_asc'>('default');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Active game detail drawer
@@ -57,6 +86,12 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showCandidateModal, setShowCandidateModal] = useState(false);
   const [showSwitchImportModal, setShowSwitchImportModal] = useState(false);
+  const [showPcSyncModal, setShowPcSyncModal] = useState(false);
+
+  // PC runtime launcher & achievement watcher state
+  const [activePcSession, setActivePcSession] = useState<ActivePlaySession | null>(null);
+  const [watcherEnabled, setWatcherEnabled] = useState(true);
+  const [sessionBannerMsg, setSessionBannerMsg] = useState<string | null>(null);
 
   // Create Form State
   const [newTitle, setNewTitle] = useState('');
@@ -64,6 +99,8 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const [newStatus, setNewStatus] = useState<RecordStatus>('in_progress');
   const [newDesc, setNewDesc] = useState('');
   const [newLocalPath, setNewLocalPath] = useState('');
+  const [newPlatforms, setNewPlatforms] = useState<string[]>([]);
+  const [customPlatformInput, setCustomPlatformInput] = useState('');
   const [creating, setCreating] = useState(false);
 
   // Candidate Scanner State
@@ -75,6 +112,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
   // Auto Match State
   const [autoMatching, setAutoMatching] = useState(false);
   const [autoMatchMsg, setAutoMatchMsg] = useState<string | null>(null);
+  const [autoMatchProgress, setAutoMatchProgress] = useState<AutoMatchProgress | null>(null);
 
   // Safe IPC invoke
   const safeInvoke = async <T,>(cmd: string, args?: Record<string, unknown>): Promise<T | null> => {
@@ -86,23 +124,90 @@ export const GamesView: React.FC<GamesViewProps> = ({
     }
   };
 
-  // Load games list
+  // Load all games and activity records together so platform/status counts stay accurate
   const loadGames = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await safeInvoke<Entity[]>('list_works', {
-        workType: 'game',
-        status: statusFilter === 'all' ? null : statusFilter,
-      });
+      const [list, acts] = await Promise.all([
+        safeInvoke<Entity[]>('list_works', {
+          workType: 'game',
+          status: null,
+        }),
+        safeInvoke<GameActivityRecord[]>('list_all_game_activities'),
+      ]);
       setGames(list || []);
+      setAllActivities(acts || []);
     } finally {
       setLoading(false);
     }
-  }, [statusFilter]);
+  }, []);
 
   useEffect(() => {
     loadGames();
   }, [loadGames]);
+
+  useEffect(() => {
+    safeInvoke<ActivePlaySession | null>('get_active_pc_session').then((sess) => {
+      if (sess) setActivePcSession(sess);
+    });
+    safeInvoke<boolean>('get_achievement_watcher_status').then((enabled) => {
+      if (typeof enabled === 'boolean') setWatcherEnabled(enabled);
+    });
+
+    const unlistenSession = listen<PcSessionEvent>('pc-session-updated', (event) => {
+      setActivePcSession(event.payload?.active || null);
+      if (event.payload?.last_completed) {
+        const lc = event.payload.last_completed;
+        setSessionBannerMsg(
+          `《${lc.work_title}》本次游玩 ${formatPlaytimeCompact(lc.elapsed_seconds)}，总本地计时已更新至 ${formatPlaytimeCompact(lc.total_playtime_seconds)} (${lc.launch_count} 次)`
+        );
+        loadGames();
+        if (onRefreshAll) onRefreshAll();
+      }
+    });
+
+    const unlistenAch = listen<AchievementToastPayload>('pc-achievement-unlocked', (event) => {
+      if (event.payload) {
+        setSessionBannerMsg(
+          `解锁成就「${event.payload.title}」(${event.payload.game_name} ${event.payload.unlocked_count}${event.payload.total_count ? `/${event.payload.total_count}` : ''})`
+        );
+        loadGames();
+        if (onRefreshAll) onRefreshAll();
+      }
+    });
+
+    const unlistenCoverProg = listen<AutoMatchProgress>('cover-match-progress', (event) => {
+      if (event.payload) {
+        setAutoMatchProgress(event.payload);
+      }
+    });
+
+    return () => {
+      unlistenSession.then((u) => u()).catch(() => {});
+      unlistenAch.then((u) => u()).catch(() => {});
+      unlistenCoverProg.then((u) => u()).catch(() => {});
+    };
+  }, [loadGames, onRefreshAll]);
+
+  const handleToggleWatcher = async () => {
+    const next = await safeInvoke<boolean>('set_achievement_watcher_enabled', {
+      enabled: !watcherEnabled,
+    });
+    if (typeof next === 'boolean') {
+      setWatcherEnabled(next);
+    }
+  };
+
+  const handleLaunchPcGame = async (workId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const session = await invoke<ActivePlaySession>('launch_pc_game', { workId });
+      setActivePcSession(session);
+      setSessionBannerMsg(null);
+    } catch (err: any) {
+      setSessionBannerMsg(typeof err === 'string' ? err : err?.message || '启动游戏失败');
+    }
+  };
 
   // Handle open path in file manager
   const handleOpenPath = async (path: string) => {
@@ -156,6 +261,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
         kind: 'game',
         status: 'planned',
         description: `扫描自本地位置: ${cand.path}`,
+        platforms: ['PC'],
       });
 
       if (newWork) {
@@ -192,25 +298,53 @@ export const GamesView: React.FC<GamesViewProps> = ({
     }
   };
 
+  const handleToggleNewPlatform = (platform: string) => {
+    const norm = normalizePlatform(platform);
+    if (!norm) return;
+    setNewPlatforms((prev) => {
+      const exists = prev.some((p) => p.toLowerCase() === norm.toLowerCase());
+      if (exists) {
+        return prev.filter((p) => p.toLowerCase() !== norm.toLowerCase());
+      }
+      return orderPlatforms([...prev, norm]);
+    });
+  };
+
+  const handleAddCustomNewPlatform = () => {
+    const norm = normalizePlatform(customPlatformInput);
+    if (!norm) return;
+    setNewPlatforms((prev) => orderPlatforms([...prev, norm]));
+    setCustomPlatformInput('');
+  };
+
   // Manual create game
   const handleCreateGame = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newTitle.trim()) return;
     setCreating(true);
     try {
+      const trimmedPath = newLocalPath.trim();
+      const effectivePlatforms =
+        newPlatforms.length > 0
+          ? orderPlatforms(newPlatforms)
+          : trimmedPath
+          ? ['PC']
+          : [];
+
       const created = await safeInvoke<Entity>('create_work', {
         title: newTitle.trim(),
         kind: 'game',
         status: newStatus,
         originalTitle: newOrigTitle.trim() || null,
         description: newDesc.trim() || null,
+        platforms: effectivePlatforms.length > 0 ? effectivePlatforms : null,
       });
 
-      if (created && newLocalPath.trim()) {
+      if (created && trimmedPath) {
         // Transactionally ensure Directory Asset and link to created work via LoomaCore
         await safeInvoke('link_work_directory', {
           workId: created.id,
-          path: newLocalPath.trim(),
+          path: trimmedPath,
         });
       }
 
@@ -219,6 +353,8 @@ export const GamesView: React.FC<GamesViewProps> = ({
       setNewOrigTitle('');
       setNewDesc('');
       setNewLocalPath('');
+      setNewPlatforms([]);
+      setCustomPlatformInput('');
       await loadGames();
       if (onRefreshAll) onRefreshAll();
     } finally {
@@ -230,6 +366,7 @@ export const GamesView: React.FC<GamesViewProps> = ({
   const handleBatchAutoMatch = async () => {
     setAutoMatching(true);
     setAutoMatchMsg(null);
+    setAutoMatchProgress(null);
     try {
       const res = await safeInvoke<AutoMatchResult>('batch_auto_match_game_covers');
       if (res) {
@@ -243,10 +380,70 @@ export const GamesView: React.FC<GamesViewProps> = ({
       setAutoMatchMsg(`自动匹配失败: ${err?.message || String(err)}`);
     } finally {
       setAutoMatching(false);
+      setAutoMatchProgress(null);
     }
   };
 
-  // Extract drives and stats
+  // Group activities by work ID
+  const activitiesByWorkId = useMemo(() => {
+    const map = new Map<string, GameActivityRecord[]>();
+    for (const act of allActivities) {
+      const list = map.get(act.work_id);
+      if (list) {
+        list.push(act);
+      } else {
+        map.set(act.work_id, [act]);
+      }
+    }
+    return map;
+  }, [allActivities]);
+
+  // Precompute resolved platforms and activity summaries per game
+  const gameComputedMap = useMemo(() => {
+    const map = new Map<string, { platforms: string[]; actSummary: GameActivitySummary }>();
+    for (const g of games) {
+      const acts = activitiesByWorkId.get(g.id) || [];
+      map.set(g.id, {
+        platforms: resolveGamePlatforms(g, acts),
+        actSummary: summarizeGameActivities(acts),
+      });
+    }
+    return map;
+  }, [games, activitiesByWorkId]);
+
+  // Dynamic platform counts across the entire library
+  const platformSummary = useMemo(() => {
+    const countMap = new Map<string, number>();
+    let unclassified = 0;
+
+    for (const g of games) {
+      const platforms = gameComputedMap.get(g.id)?.platforms || [];
+      if (platforms.length === 0) {
+        unclassified++;
+        continue;
+      }
+      for (const p of platforms) {
+        countMap.set(p, (countMap.get(p) || 0) + 1);
+      }
+    }
+
+    const orderedNames = orderPlatforms(countMap.keys());
+    const entries = orderedNames.map((platform) => ({
+      platform,
+      count: countMap.get(platform) || 0,
+    }));
+
+    return { entries, unclassified };
+  }, [games, gameComputedMap]);
+
+  const handleSelectPlatform = (nextPlatform: string) => {
+    setPlatformFilter(nextPlatform);
+    if (nextPlatform !== 'all' && nextPlatform !== 'PC') {
+      setDriveFilter('all');
+    }
+  };
+
+  // Extract drives and status metrics scoped to current platform selection
   const stats = useMemo(() => {
     let planned = 0;
     let inProgress = 0;
@@ -255,10 +452,18 @@ export const GamesView: React.FC<GamesViewProps> = ({
     let dropped = 0;
 
     const driveMap = new Map<string, number>();
-    let withLocal = 0;
-    let webOnly = 0;
+    let matchedPlatformCount = 0;
 
     games.forEach((g) => {
+      const platforms = gameComputedMap.get(g.id)?.platforms || [];
+      if (platformFilter === UNCLASSIFIED_PLATFORM) {
+        if (platforms.length > 0) return;
+      } else if (platformFilter !== 'all') {
+        if (!platforms.includes(platformFilter)) return;
+      }
+
+      matchedPlatformCount++;
+
       const meta = g.properties?.work as any;
       const st = meta?.status || g.properties?.status;
       if (st === 'planned') planned++;
@@ -267,54 +472,73 @@ export const GamesView: React.FC<GamesViewProps> = ({
       else if (st === 'paused') paused++;
       else if (st === 'dropped') dropped++;
 
-      // Check description or metadata for disk
+      // Check description for local disk drive
       const desc = g.description || '';
       const driveMatch = desc.match(/([a-zA-Z]):[/\\]/);
       if (driveMatch) {
         const d = `${driveMatch[1].toUpperCase()}:`;
         driveMap.set(d, (driveMap.get(d) || 0) + 1);
-        withLocal++;
-      } else {
-        webOnly++;
       }
     });
 
     return {
-      total: games.length,
+      total: matchedPlatformCount,
       planned,
       inProgress,
       completed,
       paused,
       dropped,
-      withLocal,
-      webOnly,
-      drives: Array.from(driveMap.entries()).map(([drive, count]) => ({ drive, count })),
+      drives: Array.from(driveMap.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([drive, count]) => ({ drive, count })),
     };
-  }, [games]);
+  }, [games, gameComputedMap, platformFilter]);
 
-  // Filtered games list
+  // Filtered and sorted games list
   const filteredGames = useMemo(() => {
-    return games.filter((g) => {
+    const filtered = games.filter((g) => {
       const meta = g.properties?.work as any;
       const st = meta?.status || g.properties?.status;
+      const computed = gameComputedMap.get(g.id);
+      const platforms = computed?.platforms || [];
+      const actSummary = computed?.actSummary;
+      const acts = activitiesByWorkId.get(g.id) || [];
+
+      // Platform filter
+      if (platformFilter === UNCLASSIFIED_PLATFORM) {
+        if (platforms.length > 0) return false;
+      } else if (platformFilter !== 'all') {
+        if (!platforms.includes(platformFilter)) return false;
+      }
 
       // Status
       if (statusFilter !== 'all' && st !== statusFilter) return false;
 
-      // Search query
+      // Search query (title, original_title, aliases, description, platforms, external_id / Title ID)
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const tMatch = g.title.toLowerCase().includes(q);
         const origMatch = meta?.original_title?.toLowerCase().includes(q);
+        const aliasMatch = Array.isArray(meta?.aliases)
+          ? meta.aliases.some((al: string) => al.toLowerCase().includes(q))
+          : false;
         const descMatch = g.description?.toLowerCase().includes(q);
-        if (!tMatch && !origMatch && !descMatch) return false;
+        const platMatch = platforms.some((p) => p.toLowerCase().includes(q));
+        const actMatch = acts.some(
+          (a) =>
+            a.external_id.toLowerCase().includes(q) ||
+            (a.title_hint?.toLowerCase().includes(q) ?? false)
+        );
+        if (!tMatch && !origMatch && !aliasMatch && !descMatch && !platMatch && !actMatch) {
+          return false;
+        }
       }
 
-      // Presence filter
+      // Source presence filter
       const desc = g.description || '';
       const hasDrive = /[a-zA-Z]:[/\\]/.test(desc);
-      if (presenceFilter === 'with_local' && !hasDrive) return false;
-      if (presenceFilter === 'web_only' && hasDrive) return false;
+      if (sourceFilter === 'with_local' && !hasDrive) return false;
+      if (sourceFilter === 'with_activity' && !actSummary?.hasActivity) return false;
 
       // Drive filter
       if (driveFilter !== 'all') {
@@ -326,7 +550,42 @@ export const GamesView: React.FC<GamesViewProps> = ({
 
       return true;
     });
-  }, [games, statusFilter, searchQuery, presenceFilter, driveFilter]);
+
+    if (sortBy === 'default') return filtered;
+
+    return [...filtered].sort((a, b) => {
+      const sa = gameComputedMap.get(a.id)?.actSummary;
+      const sb = gameComputedMap.get(b.id)?.actSummary;
+
+      if (sortBy === 'playtime_desc') {
+        const diff = (sb?.totalPlaytimeSeconds || 0) - (sa?.totalPlaytimeSeconds || 0);
+        if (diff !== 0) return diff;
+        const lDiff = (sb?.totalLaunches || 0) - (sa?.totalLaunches || 0);
+        if (lDiff !== 0) return lDiff;
+        return a.title.localeCompare(b.title, 'zh-CN');
+      }
+
+      if (sortBy === 'last_played_desc') {
+        const diff = (sb?.lastPlayedMs || 0) - (sa?.lastPlayedMs || 0);
+        if (diff !== 0) return diff;
+        const pDiff = (sb?.totalPlaytimeSeconds || 0) - (sa?.totalPlaytimeSeconds || 0);
+        if (pDiff !== 0) return pDiff;
+        return a.title.localeCompare(b.title, 'zh-CN');
+      }
+
+      return a.title.localeCompare(b.title, 'zh-CN');
+    });
+  }, [
+    games,
+    gameComputedMap,
+    activitiesByWorkId,
+    platformFilter,
+    statusFilter,
+    searchQuery,
+    sourceFilter,
+    driveFilter,
+    sortBy,
+  ]);
 
   const getStatusBadge = (status?: string) => {
     switch (status) {
@@ -388,16 +647,39 @@ export const GamesView: React.FC<GamesViewProps> = ({
                 </div>
                 <h1 className="text-xl font-bold tracking-tight text-white">个人游戏库</h1>
                 <span className="text-xs px-2.5 py-0.5 rounded-full bg-neutral-800 text-neutral-300 font-mono">
-                  {stats.total} 款游戏
+                  {platformFilter === 'all'
+                    ? `${games.length} 款游戏`
+                    : `${platformFilter === UNCLASSIFIED_PLATFORM ? '未分类' : platformFilter} · ${stats.total} / ${games.length} 款`}
                 </span>
               </div>
               <p className="text-xs text-neutral-400 mt-1">
-                统一记录分散在各大硬盘、Steam及单机目录中的游戏档案，无需搬移原始游戏文件
+                统一管理 PC、Switch 及多平台游戏档案、累计游玩时长与本地存储位置，同一作品跨平台共用档案不重复
               </p>
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <AiStatusBadge />
+
+              <button
+                onClick={handleToggleWatcher}
+                className={`px-3 py-2 rounded-lg border text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer shadow-sm ${
+                  watcherEnabled
+                    ? 'bg-amber-950/30 hover:bg-amber-900/30 text-amber-300 border-amber-500/30'
+                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 border-neutral-800'
+                }`}
+                title="后台静默监听学习版离线成就解锁并在桌面右下角弹出 Steam 风格通知"
+              >
+                {watcherEnabled ? <Bell className="w-3.5 h-3.5 text-amber-400" /> : <BellOff className="w-3.5 h-3.5" />}
+                <span>成就监听: {watcherEnabled ? '开启' : '暂停'}</span>
+              </button>
+
+              <button
+                onClick={() => setShowPcSyncModal(true)}
+                className="px-3.5 py-2 rounded-lg bg-sky-950/40 hover:bg-sky-900/40 text-sky-300 border border-sky-500/30 text-xs font-medium flex items-center gap-2 transition-all cursor-pointer shadow-sm"
+              >
+                <Monitor className="w-4 h-4 text-sky-400" />
+                <span>同步 PC 离线存档/成就</span>
+              </button>
 
               <button
                 onClick={() => setShowSwitchImportModal(true)}
@@ -414,7 +696,13 @@ export const GamesView: React.FC<GamesViewProps> = ({
                 title="自动为尚未设置封面的 Switch 与 Steam 游戏拉取官方海报并持久化"
               >
                 <Sparkles className={`w-4 h-4 text-emerald-400 ${autoMatching ? 'animate-spin' : ''}`} />
-                <span>{autoMatching ? '正在匹配封面...' : '一键匹配在线封面'}</span>
+                <span>
+                  {autoMatching
+                    ? autoMatchProgress
+                      ? `正在匹配 (${autoMatchProgress.current}/${autoMatchProgress.total})...`
+                      : '正在匹配封面...'
+                    : '一键匹配在线封面'}
+                </span>
               </button>
 
               <button
@@ -440,8 +728,58 @@ export const GamesView: React.FC<GamesViewProps> = ({
             </div>
           </div>
 
-          {/* Quick Metrics Bar & Disk Distribution */}
-          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-neutral-800/50 text-xs">
+          {/* Dynamic Platform Filter Bar */}
+          <div className="flex flex-wrap items-center gap-2 pb-2.5 mb-2.5 border-b border-neutral-800/50 text-xs">
+            <span className="text-neutral-400 font-medium flex items-center gap-1">
+              <Layers className="w-3.5 h-3.5 text-neutral-500" />
+              <span>平台筛选:</span>
+            </span>
+            <button
+              onClick={() => handleSelectPlatform('all')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                platformFilter === 'all'
+                  ? 'bg-neutral-800 text-white border-neutral-600'
+                  : 'bg-neutral-900/60 text-neutral-400 border-neutral-800 hover:text-neutral-200'
+              }`}
+            >
+              全部 ({games.length})
+            </button>
+            {platformSummary.entries.map(({ platform, count }) => {
+              const active = platformFilter === platform;
+              return (
+                <button
+                  key={platform}
+                  onClick={() => handleSelectPlatform(active ? 'all' : platform)}
+                  className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                    active
+                      ? getPlatformBadgeClass(platform, true)
+                      : 'bg-neutral-900/60 text-neutral-400 border-neutral-800 hover:text-neutral-200 hover:border-neutral-700'
+                  }`}
+                >
+                  {platform} ({count})
+                </button>
+              );
+            })}
+            {platformSummary.unclassified > 0 && (
+              <button
+                onClick={() =>
+                  handleSelectPlatform(
+                    platformFilter === UNCLASSIFIED_PLATFORM ? 'all' : UNCLASSIFIED_PLATFORM
+                  )
+                }
+                className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                  platformFilter === UNCLASSIFIED_PLATFORM
+                    ? 'bg-neutral-700 text-white border-neutral-500'
+                    : 'bg-neutral-900/60 text-neutral-500 border-neutral-800 hover:text-neutral-300'
+                }`}
+              >
+                未分类 ({platformSummary.unclassified})
+              </button>
+            )}
+          </div>
+
+          {/* Quick Metrics Bar & Context-Aware Disk Distribution */}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-neutral-500 font-medium">状态指标:</span>
             <button
               onClick={() => setStatusFilter('all')}
@@ -476,74 +814,90 @@ export const GamesView: React.FC<GamesViewProps> = ({
               想玩 ({stats.planned})
             </button>
 
-            <span className="text-neutral-700 mx-1">|</span>
+            {(platformFilter === 'all' || platformFilter === 'PC') && stats.drives.length > 0 && (
+              <>
+                <span className="text-neutral-700 mx-1">|</span>
 
-            <span className="text-neutral-500 font-medium">盘符分布:</span>
-            {stats.drives.map((d) => (
-              <button
-                key={d.drive}
-                onClick={() => setDriveFilter(driveFilter === d.drive ? 'all' : d.drive)}
-                className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors flex items-center gap-1 ${
-                  driveFilter === d.drive
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                    : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 border border-neutral-800'
-                }`}
-              >
-                <HardDrive className="w-3 h-3 text-neutral-500" />
-                <span>{d.drive}</span>
-                <span className="text-[10px] text-neutral-500">({d.count})</span>
-              </button>
-            ))}
-
-            {stats.webOnly > 0 && (
-              <button
-                onClick={() => setPresenceFilter(presenceFilter === 'web_only' ? 'all' : 'web_only')}
-                className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
-                  presenceFilter === 'web_only'
-                    ? 'bg-neutral-800 text-white'
-                    : 'text-neutral-500 hover:text-neutral-300'
-                }`}
-              >
-                仅网页/未关联本地 ({stats.webOnly})
-              </button>
+                <span className="text-neutral-500 font-medium">盘符分布:</span>
+                {stats.drives.map((d) => (
+                  <button
+                    key={d.drive}
+                    onClick={() => setDriveFilter(driveFilter === d.drive ? 'all' : d.drive)}
+                    className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors flex items-center gap-1 ${
+                      driveFilter === d.drive
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'bg-neutral-900 hover:bg-neutral-800 text-neutral-400 border border-neutral-800'
+                    }`}
+                  >
+                    <HardDrive className="w-3 h-3 text-neutral-500" />
+                    <span>{d.drive}</span>
+                    <span className="text-[10px] text-neutral-500">({d.count})</span>
+                  </button>
+                ))}
+              </>
             )}
           </div>
         </div>
 
         {/* Filter Controls & Search */}
-        <div className="px-6 py-3 border-b border-neutral-800 flex items-center justify-between gap-4 bg-neutral-950/60">
-          <div className="relative flex-1 max-w-md">
+        <div className="px-6 py-3 border-b border-neutral-800 flex flex-wrap items-center justify-between gap-4 bg-neutral-950/60">
+          <div className="relative flex-1 min-w-[220px] max-w-md">
             <Search className="w-4 h-4 text-neutral-500 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
-              placeholder="搜索游戏名称、原名或本地存储路径..."
+              placeholder="搜索游戏名称、别名、平台、Title ID 或本地路径..."
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full pl-9 pr-4 py-1.5 bg-neutral-900/80 border border-neutral-800 rounded-lg text-xs text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-emerald-500 transition-colors"
             />
           </div>
 
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
             <button
-              onClick={() => setPresenceFilter('all')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
-                presenceFilter === 'all' ? 'bg-neutral-800 text-neutral-100' : 'text-neutral-400 hover:text-neutral-200'
+              onClick={() => setSourceFilter('all')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                sourceFilter === 'all' ? 'bg-neutral-800 text-neutral-100' : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
               全部
             </button>
             <button
-              onClick={() => setPresenceFilter('with_local')}
-              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1 ${
-                presenceFilter === 'with_local' ? 'bg-neutral-800 text-emerald-400' : 'text-neutral-400 hover:text-neutral-200'
+              onClick={() => setSourceFilter(sourceFilter === 'with_local' ? 'all' : 'with_local')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1 cursor-pointer ${
+                sourceFilter === 'with_local' ? 'bg-neutral-800 text-emerald-400' : 'text-neutral-400 hover:text-neutral-200'
               }`}
             >
               <Folder className="w-3.5 h-3.5" />
               <span>本地已关联</span>
             </button>
             <button
+              onClick={() => setSourceFilter(sourceFilter === 'with_activity' ? 'all' : 'with_activity')}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors flex items-center gap-1 cursor-pointer ${
+                sourceFilter === 'with_activity' ? 'bg-neutral-800 text-red-400' : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+            >
+              <Clock3 className="w-3.5 h-3.5" />
+              <span>有游玩记录</span>
+            </button>
+
+            <div className="flex items-center gap-1.5 ml-1 pl-2 border-l border-neutral-800">
+              <ArrowUpDown className="w-3.5 h-3.5 text-neutral-500" />
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value as any)}
+                className="px-2 py-1 bg-neutral-900 border border-neutral-800 rounded-md text-xs text-neutral-200 focus:outline-none focus:border-emerald-500 cursor-pointer"
+                title="排序方式"
+              >
+                <option value="default">默认排序</option>
+                <option value="playtime_desc">游玩时长 ↓</option>
+                <option value="last_played_desc">最近游玩 ↓</option>
+                <option value="title_asc">名称 A-Z</option>
+              </select>
+            </div>
+
+            <button
               onClick={() => loadGames()}
-              className="p-1.5 rounded-md hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 transition-colors ml-2"
+              className="p-1.5 rounded-md hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200 transition-colors ml-1"
               title="刷新游戏列表"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -551,19 +905,61 @@ export const GamesView: React.FC<GamesViewProps> = ({
           </div>
         </div>
 
-        {/* Auto Match Notification Banner */}
-        {autoMatchMsg && (
-          <div className="mx-6 mt-4 p-3 rounded-xl bg-emerald-950/40 border border-emerald-800 text-xs text-emerald-300 flex items-center justify-between animate-in fade-in">
-            <div className="flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>{autoMatchMsg}</span>
-            </div>
-            <button
-              onClick={() => setAutoMatchMsg(null)}
-              className="text-neutral-500 hover:text-neutral-300 ml-2 p-0.5 cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
+        {/* Active PC Play Session / Notification Banner */}
+        {(activePcSession || sessionBannerMsg || autoMatchMsg || (autoMatching && autoMatchProgress)) && (
+          <div className="mx-6 mt-4 space-y-2">
+            {autoMatching && autoMatchProgress && (
+              <div className="p-3 rounded-xl bg-sky-950/40 border border-sky-500/40 text-xs text-sky-200 flex items-center justify-between animate-in fade-in">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="w-4 h-4 text-sky-400 animate-spin shrink-0" />
+                  <span className="truncate">
+                    正在后台并发匹配封面 ({autoMatchProgress.current}/{autoMatchProgress.total})：
+                    <strong>《{autoMatchProgress.title}》</strong> · 已成功 {autoMatchProgress.matched_count}
+                  </span>
+                </div>
+              </div>
+            )}
+            {activePcSession && (
+              <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-500/40 text-xs text-emerald-200 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
+                  <span>
+                    正在游玩并后台计时中: <strong>《{activePcSession.work_title}》</strong>（退出游戏后自动结算累计时长）
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-emerald-300 truncate max-w-xs">
+                  {activePcSession.executable_path}
+                </span>
+              </div>
+            )}
+            {sessionBannerMsg && (
+              <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/30 text-xs text-amber-200 flex items-center justify-between">
+                <div className="flex items-center gap-2">
+                  <Trophy className="w-4 h-4 text-amber-400 shrink-0" />
+                  <span>{sessionBannerMsg}</span>
+                </div>
+                <button
+                  onClick={() => setSessionBannerMsg(null)}
+                  className="text-neutral-400 hover:text-neutral-200 ml-2 p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+            {autoMatchMsg && (
+              <div className="p-3 rounded-xl bg-emerald-950/40 border border-emerald-800 text-xs text-emerald-300 flex items-center justify-between animate-in fade-in">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>{autoMatchMsg}</span>
+                </div>
+                <button
+                  onClick={() => setAutoMatchMsg(null)}
+                  className="text-neutral-500 hover:text-neutral-300 ml-2 p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -597,6 +993,11 @@ export const GamesView: React.FC<GamesViewProps> = ({
                 const pathMatch = desc.match(/[a-zA-Z]:[/\\][^,\n\r]+/);
                 const localPath = pathMatch ? pathMatch[0].trim() : null;
                 const isSelected = activeGameId === game.id;
+                const computed = gameComputedMap.get(game.id);
+                const platforms = computed?.platforms || [];
+                const actSummary = computed?.actSummary;
+                const executablePath = meta?.type_metadata?.executable_path as string | undefined;
+                const isRunningThis = activePcSession?.work_id === game.id;
 
                 return (
                   <div
@@ -618,13 +1019,29 @@ export const GamesView: React.FC<GamesViewProps> = ({
                         />
                       </div>
 
-                      {/* Top Bar: Kind Badge & Status */}
-                      <div className="flex items-center justify-between mb-2">
-                        <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-neutral-800 text-neutral-300 flex items-center gap-1">
-                          <Gamepad2 className="w-3 h-3 text-emerald-400" />
-                          <span>Game</span>
-                        </span>
-                        {getStatusBadge(meta?.status || game.properties?.status)}
+                      {/* Top Bar: Platform Badges & Status */}
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-1 flex-wrap min-w-0">
+                          {platforms.length > 0 ? (
+                            platforms.map((platform) => (
+                              <span
+                                key={platform}
+                                className={`text-[10px] font-mono px-2 py-0.5 rounded border flex items-center gap-1 ${getPlatformBadgeClass(platform)}`}
+                              >
+                                <Gamepad2 className="w-2.5 h-2.5 opacity-80" />
+                                <span>{platform}</span>
+                              </span>
+                            ))
+                          ) : (
+                            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-neutral-800 text-neutral-300 flex items-center gap-1">
+                              <Gamepad2 className="w-3 h-3 text-emerald-400" />
+                              <span>Game</span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="shrink-0">
+                          {getStatusBadge(meta?.status || game.properties?.status)}
+                        </div>
                       </div>
 
                       {/* Title & Original Title */}
@@ -646,7 +1063,48 @@ export const GamesView: React.FC<GamesViewProps> = ({
                     </div>
 
                     {/* Bottom Details & Progress */}
-                    <div className="space-y-3 pt-3 border-t border-neutral-800/60 mt-2">
+                    <div className="space-y-2.5 pt-3 border-t border-neutral-800/60 mt-2">
+                      {/* Playtime & Activity Badge */}
+                      {actSummary?.hasActivity && (
+                        <div className="flex items-center justify-between gap-2 text-xs bg-neutral-950/80 px-2.5 py-1.5 rounded-lg border border-neutral-800/80">
+                          <div className="flex items-center gap-1.5 min-w-0 text-neutral-300">
+                            <Clock3 className="w-3.5 h-3.5 text-red-400 shrink-0" />
+                            <span className="font-mono text-[11px] text-emerald-400 font-semibold">
+                              {actSummary.totalPlaytimeSeconds > 0
+                                ? `累计 ${formatPlaytimeCompact(actSummary.totalPlaytimeSeconds)}`
+                                : actSummary.achievementLabel || '已关联记录'}
+                            </span>
+                            {actSummary.totalLaunches > 0 && (
+                              <span className="text-[11px] text-neutral-400 font-mono">
+                                · {actSummary.totalLaunches} 次
+                              </span>
+                            )}
+                          </div>
+                          {actSummary.primarySourceLabel && (
+                            <span className="text-[10px] font-mono text-neutral-500 truncate max-w-[125px]">
+                              {actSummary.primarySourceLabel}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {/* Bound Executable Quick Launcher */}
+                      {executablePath && (
+                        <div className="flex items-center justify-between gap-2 text-xs bg-emerald-950/20 px-2.5 py-1.5 rounded-lg border border-emerald-500/25">
+                          <span className="font-mono text-[11px] text-neutral-300 truncate" title={executablePath}>
+                            {executablePath.split(/[/\\]/).pop()}
+                          </span>
+                          <button
+                            onClick={(e) => handleLaunchPcGame(game.id, e)}
+                            disabled={!!activePcSession}
+                            className="px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50"
+                          >
+                            <Play className="w-2.5 h-2.5 fill-current" />
+                            <span>{isRunningThis ? '运行计时中' : '启动并计时'}</span>
+                          </button>
+                        </div>
+                      )}
+
                       {/* Local Path Badge */}
                       {localPath ? (
                         <div className="flex items-center justify-between gap-2 text-xs bg-neutral-950/80 px-2.5 py-1.5 rounded-lg border border-neutral-800/80">
@@ -667,12 +1125,12 @@ export const GamesView: React.FC<GamesViewProps> = ({
                             打开
                           </button>
                         </div>
-                      ) : (
+                      ) : !actSummary?.hasActivity && !executablePath ? (
                         <div className="text-[11px] text-neutral-600 flex items-center gap-1 italic">
                           <ExternalLink className="w-3 h-3" />
-                          <span>仅网络记录 / 未绑定本地路径</span>
+                          <span>手动建档作品</span>
                         </div>
-                      )}
+                      ) : null}
 
                       {/* Progress Bar & Stepper */}
                       <div className="flex items-center justify-between gap-3 text-xs">
@@ -680,7 +1138,9 @@ export const GamesView: React.FC<GamesViewProps> = ({
                           <div className="flex justify-between text-[11px] text-neutral-400 mb-1">
                             <span>游玩进度</span>
                             <span className="font-mono font-medium text-emerald-400">
-                              {progress ? `${progress.position} ${progress.unit || '章'}` : '0'}
+                              {progress
+                                ? `${progress.position}${progress.total_positions ? ` / ${progress.total_positions}` : ''} ${progress.unit || '章'}`
+                                : '0'}
                             </span>
                           </div>
                           <div className="w-full bg-neutral-800 h-1.5 rounded-full overflow-hidden">
@@ -909,7 +1369,11 @@ export const GamesView: React.FC<GamesViewProps> = ({
                 <span>录入新游戏档案</span>
               </h3>
               <button
-                onClick={() => setShowCreateModal(false)}
+                onClick={() => {
+                  setShowCreateModal(false);
+                  setNewPlatforms([]);
+                  setCustomPlatformInput('');
+                }}
                 className="p-1 rounded hover:bg-neutral-800 text-neutral-400 hover:text-neutral-200"
               >
                 <X className="w-4 h-4" />
@@ -963,6 +1427,55 @@ export const GamesView: React.FC<GamesViewProps> = ({
 
               <div>
                 <label className="block text-xs font-medium text-neutral-300 mb-1.5">
+                  所属平台 (可多选)
+                </label>
+                <div className="flex flex-wrap gap-1.5 mb-2">
+                  {orderPlatforms([...PRESET_GAME_PLATFORMS, ...newPlatforms]).map((platform) => {
+                    const selected = newPlatforms.some(
+                      (p) => p.toLowerCase() === platform.toLowerCase()
+                    );
+                    return (
+                      <button
+                        key={platform}
+                        type="button"
+                        onClick={() => handleToggleNewPlatform(platform)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                          selected
+                            ? getPlatformBadgeClass(platform, true)
+                            : 'bg-neutral-950 text-neutral-400 border-neutral-800 hover:text-neutral-200 hover:border-neutral-700'
+                        }`}
+                      >
+                        {platform}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    placeholder="自定义平台，例如 PS5 / Steam Deck..."
+                    value={customPlatformInput}
+                    onChange={(e) => setCustomPlatformInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        handleAddCustomNewPlatform();
+                      }
+                    }}
+                    className="flex-1 px-3 py-1.5 bg-neutral-950 border border-neutral-800 rounded-lg text-xs text-neutral-100 placeholder-neutral-500 focus:outline-none focus:border-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleAddCustomNewPlatform}
+                    className="px-3 py-1.5 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-xs font-medium transition-colors"
+                  >
+                    + 添加
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-neutral-300 mb-1.5">
                   本地存储目录 (可选)
                 </label>
                 <input
@@ -990,7 +1503,11 @@ export const GamesView: React.FC<GamesViewProps> = ({
               <div className="pt-2 flex justify-end gap-2.5">
                 <button
                   type="button"
-                  onClick={() => setShowCreateModal(false)}
+                  onClick={() => {
+                    setShowCreateModal(false);
+                    setNewPlatforms([]);
+                    setCustomPlatformInput('');
+                  }}
                   className="px-4 py-2 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-xs font-medium transition-colors"
                 >
                   取消
@@ -1011,6 +1528,15 @@ export const GamesView: React.FC<GamesViewProps> = ({
       <SwitchImportModal
         isOpen={showSwitchImportModal}
         onClose={() => setShowSwitchImportModal(false)}
+        onSuccess={async () => {
+          await loadGames();
+          if (onRefreshAll) await onRefreshAll();
+        }}
+      />
+      {/* PC Offline Save & Achievement Sync Modal */}
+      <PcOfflineSyncModal
+        isOpen={showPcSyncModal}
+        onClose={() => setShowPcSyncModal(false)}
         onSuccess={async () => {
           await loadGames();
           if (onRefreshAll) await onRefreshAll();

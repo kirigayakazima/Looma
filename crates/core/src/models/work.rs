@@ -208,6 +208,12 @@ pub struct GameSpecificMeta {
     pub publisher: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_appid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -625,6 +631,18 @@ pub struct AutoMatchResult {
     pub skipped_count: usize,
     pub failed_count: usize,
     pub matched_titles: Vec<String>,
+}
+
+/// Live progress update streamed while batch auto cover matching runs in the background
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoMatchProgress {
+    pub current: usize,
+    pub total: usize,
+    pub work_id: String,
+    pub title: String,
+    pub matched_count: usize,
+    pub failed_count: usize,
+    pub skipped_count: usize,
 }
 
 /// Status of the local or remote OpenAI-compatible AI service (e.g. Gemini reverse proxy on :8081)

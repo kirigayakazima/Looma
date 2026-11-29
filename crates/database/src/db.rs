@@ -4721,7 +4721,11 @@ impl GameActivityService for LoomaDb {
                         RecordStatus::InProgress,
                         None,
                         None,
-                    );
+                    )
+                    .with_type_metadata(TypeSpecificMetadata::Game(GameSpecificMeta {
+                        platform: Some(vec!["Switch".to_string()]),
+                        ..Default::default()
+                    }));
                     let props_json = serde_json::to_string(&entity.properties)
                         .map_err(LoomaError::Serialization)?;
 

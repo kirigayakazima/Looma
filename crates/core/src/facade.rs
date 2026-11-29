@@ -8,6 +8,7 @@ use base64::Engine;
 use crate::error::{LoomaError, LoomaResult};
 use crate::events::{DomainEvent, EventBus, EventEnvelope};
 use crate::models::*;
+use crate::pc_offline::*;
 use crate::services::*;
 
 pub trait VaultRepository:
@@ -942,11 +943,28 @@ impl LoomaCore {
         let key = api_key.unwrap_or("sk-gemini");
         let model = "gemini-flash-lite";
 
+        let loopback_probe = crate::http::is_loopback_port_open(&ep, 250);
+        if loopback_probe == Some(false) {
+            return AiServiceStatus {
+                online: false,
+                endpoint: ep,
+                model: model.to_string(),
+                latency_ms: None,
+                message: Some("Local AI port unreachable (fast TCP probe)".to_string()),
+            };
+        }
+
+        let agent = if loopback_probe.is_some() {
+            crate::http::direct_agent(3)
+        } else {
+            crate::http::external_agent(3)
+        };
+
         let start = std::time::Instant::now();
         let models_url = format!("{ep}/models");
 
-        match ureq::get(&models_url)
-            .timeout(std::time::Duration::from_millis(3500))
+        match agent
+            .get(&models_url)
             .set("Authorization", &format!("Bearer {key}"))
             .call()
         {
@@ -1022,9 +1040,14 @@ impl LoomaCore {
             "temperature": 0.2
         });
 
+        let agent = if crate::http::is_loopback_port_open(&ep, 250).is_some() {
+            crate::http::direct_agent(18)
+        } else {
+            crate::http::external_agent(18)
+        };
         let chat_url = format!("{ep}/chat/completions");
-        let resp = ureq::post(&chat_url)
-            .timeout(std::time::Duration::from_secs(18))
+        let resp = agent
+            .post(&chat_url)
             .set("Authorization", &format!("Bearer {key}"))
             .set("Content-Type", "application/json")
             .send_string(&body.to_string())
@@ -1064,42 +1087,401 @@ impl LoomaCore {
         Ok(analysis)
     }
 
-    fn download_steam_cover_with_fallbacks(
-        &self,
-        actor: &str,
-        work_id: &str,
-        app_id_str: &str,
-        tiny_image: Option<&str>,
-    ) -> bool {
-        let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{app_id_str}/library_600x900.jpg");
-        if self.download_and_set_work_cover(actor, work_id, &capsule_url, false).is_ok() {
-            return true;
+    pub fn normalize_for_similarity(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            let folded = match c {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+                '\u{3000}' => ' ',
+                _ => c,
+            };
+            for lc in folded.to_lowercase() {
+                if lc.is_alphanumeric() {
+                    out.push(lc);
+                }
+            }
         }
-        let header_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{app_id_str}/header.jpg");
-        if self.download_and_set_work_cover(actor, work_id, &header_url, false).is_ok() {
-            return true;
+        out
+    }
+
+    fn normalized_words_for_similarity(s: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        for c in s.chars() {
+            let folded = match c {
+                '\u{FF01}'..='\u{FF5E}' => char::from_u32((c as u32) - 0xFEE0).unwrap_or(c),
+                _ => c,
+            };
+            if folded.is_ascii_alphanumeric() {
+                cur.push(folded.to_ascii_lowercase());
+            } else {
+                if cur.len() >= 2 {
+                    tokens.push(cur.clone());
+                }
+                cur.clear();
+            }
         }
-        let cdn_header = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id_str}/header.jpg");
-        if self.download_and_set_work_cover(actor, work_id, &cdn_header, false).is_ok() {
-            return true;
+        if cur.len() >= 2 {
+            tokens.push(cur);
         }
-        if let Some(tiny) = tiny_image {
-            if self.download_and_set_work_cover(actor, work_id, tiny, false).is_ok() {
+        tokens
+    }
+
+    pub fn titles_reasonably_match(query: &str, candidates: &[&str]) -> bool {
+        use std::collections::HashSet;
+
+        let nq = Self::normalize_for_similarity(query);
+        let q_chars: HashSet<char> = nq.chars().collect();
+        let q_words: HashSet<String> = Self::normalized_words_for_similarity(query)
+            .into_iter()
+            .filter(|w| !matches!(w.as_str(), "the" | "and" | "of" | "ver" | "tc" | "fd" | "demo"))
+            .collect();
+
+        if nq.chars().count() < 2 {
+            return false;
+        }
+
+        for cand in candidates {
+            let nc = Self::normalize_for_similarity(cand);
+            if nc.chars().count() < 2 {
+                continue;
+            }
+            if nq == nc {
                 return true;
+            }
+            if (nq.chars().count() >= 3 && nc.contains(&nq))
+                || (nc.chars().count() >= 3 && nq.contains(&nc))
+            {
+                return true;
+            }
+
+            if !q_words.is_empty() {
+                let c_words: HashSet<String> = Self::normalized_words_for_similarity(cand)
+                    .into_iter()
+                    .filter(|w| !matches!(w.as_str(), "the" | "and" | "of" | "ver" | "tc" | "fd" | "demo"))
+                    .collect();
+                if !c_words.is_empty() {
+                    let word_overlap = q_words.intersection(&c_words).count();
+                    let min_words = q_words.len().min(c_words.len());
+                    if word_overlap >= 2 && (word_overlap as f64 / min_words as f64) >= 0.55 {
+                        return true;
+                    }
+                }
+            }
+
+            let c_chars: HashSet<char> = nc.chars().collect();
+            let min_chars = q_chars.len().min(c_chars.len());
+            if min_chars >= 4 {
+                let overlap = q_chars.intersection(&c_chars).count();
+                if (overlap as f64 / min_chars as f64) >= 0.6 {
+                    return true;
+                }
             }
         }
         false
     }
 
-    pub fn download_and_set_work_cover(
+    fn strip_tilde_and_edition_suffix(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut in_tilde = false;
+        for c in raw.chars() {
+            if c == '~' || c == '～' {
+                in_tilde = !in_tilde;
+                out.push(' ');
+            } else if !in_tilde {
+                out.push(c);
+            }
+        }
+        let mut cleaned = Self::clean_game_title_for_search(&out);
+        for suffix in [
+            "10th anniversary",
+            "anniversary",
+            "classic98",
+            "classic",
+        ] {
+            let lower = cleaned.to_lowercase();
+            if let Some(pos) = lower.find(suffix) {
+                cleaned.replace_range(pos..pos + suffix.len(), " ");
+            }
+        }
+        cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn build_cover_search_queries(work: &Entity) -> Vec<String> {
+        let mut queries = Vec::new();
+        let mut push_q = |raw: &str| {
+            let cleaned = Self::clean_game_title_for_search(raw);
+            if cleaned.chars().count() >= 2 && !queries.iter().any(|q: &String| q.eq_ignore_ascii_case(&cleaned)) {
+                queries.push(cleaned);
+            }
+            let simpler = Self::strip_tilde_and_edition_suffix(raw);
+            if simpler.chars().count() >= 2 && !queries.iter().any(|q: &String| q.eq_ignore_ascii_case(&simpler)) {
+                queries.push(simpler);
+            }
+        };
+
+        if let Some(meta) = work.as_work_metadata() {
+            if let Some(ref orig) = meta.original_title {
+                push_q(orig);
+            }
+            for al in &meta.aliases {
+                push_q(al);
+            }
+        }
+        push_q(&work.title);
+        queries
+    }
+
+    fn fetch_steam_app_header_image(agent: &ureq::Agent, app_id: &str) -> Option<String> {
+        let url = format!("https://store.steampowered.com/api/appdetails?appids={app_id}&l=schinese&filters=basic");
+        let resp = agent.get(&url).set("User-Agent", "Mozilla/5.0").call().ok()?;
+        if resp.status() != 200 {
+            return None;
+        }
+        let val: serde_json::Value = serde_json::from_reader(resp.into_reader()).ok()?;
+        let app_obj = val.get(app_id)?;
+        if app_obj.get("success").and_then(|v| v.as_bool()) != Some(true) {
+            return None;
+        }
+        app_obj
+            .get("data")?
+            .get("header_image")?
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn search_steam_store(agent: &ureq::Agent, query: &str) -> Vec<(u64, String, Option<String>)> {
+        let encoded = Self::percent_encode(query);
+        for cc_param in ["cc=CN&l=schinese", "cc=US"] {
+            let search_url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&{cc_param}");
+            if let Ok(resp) = agent.get(&search_url).call() {
+                if resp.status() == 200 {
+                    if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
+                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
+                            let mut hits = Vec::new();
+                            for item in items.iter().take(6) {
+                                if let (Some(id), Some(name)) = (
+                                    item.get("id").and_then(|v| v.as_u64()),
+                                    item.get("name").and_then(|v| v.as_str()),
+                                ) {
+                                    let tiny = item
+                                        .get("tiny_image")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    hits.push((id, name.to_string(), tiny));
+                                }
+                            }
+                            if !hits.is_empty() {
+                                return hits;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn search_vndb_covers(agent: &ureq::Agent, query: &str) -> Vec<(String, String, String)> {
+        let body = json!({
+            "filters": ["search", "=", query],
+            "fields": "id,title,alttitle,image.url",
+            "results": 5
+        });
+        let Ok(resp) = agent
+            .post("https://api.vndb.org/kana/vn")
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .set("Content-Type", "application/json")
+            .send_string(&body.to_string())
+        else {
+            return Vec::new();
+        };
+        if resp.status() != 200 {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
+            for item in arr {
+                let title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                let alt = item.get("alttitle").and_then(|v| v.as_str()).unwrap_or("");
+                let img = item.get("image").and_then(|i| i.get("url")).and_then(|v| v.as_str());
+                if let Some(url) = img {
+                    if !url.is_empty() {
+                        hits.push((title.to_string(), alt.to_string(), url.to_string()));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn search_bangumi_covers(agent: &ureq::Agent, query: &str) -> Vec<(String, String, String)> {
+        let encoded = Self::percent_encode(query);
+        let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded}?type=4");
+        let Ok(resp) = agent
+            .get(&bgm_url)
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .call()
+        else {
+            return Vec::new();
+        };
+        if resp.status() != 200 {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) else {
+            return Vec::new();
+        };
+        let mut hits = Vec::new();
+        if let Some(list) = val.get("list").and_then(|v| v.as_array()) {
+            for item in list.iter().take(6) {
+                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let name_cn = item.get("name_cn").and_then(|v| v.as_str()).unwrap_or("");
+                let img_url = item
+                    .get("images")
+                    .and_then(|img| img.get("large").or_else(|| img.get("common")))
+                    .and_then(|v| v.as_str());
+                if let Some(u) = img_url {
+                    if !u.is_empty() {
+                        let secure_url = if u.starts_with("http://") {
+                            u.replacen("http://", "https://", 1)
+                        } else {
+                            u.to_string()
+                        };
+                        hits.push((name.to_string(), name_cn.to_string(), secure_url));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
+    fn extract_largest_png_from_exe(exe_path: &Path) -> Option<Vec<u8>> {
+        let meta = std::fs::metadata(exe_path).ok()?;
+        // Avoid scanning huge multi-hundred-MB Shipping executables directly
+        if meta.len() == 0 || meta.len() > 20 * 1024 * 1024 {
+            return None;
+        }
+        let bytes = std::fs::read(exe_path).ok()?;
+        const PNG_HDR: &[u8] = b"\x89PNG\r\n\x1a\n";
+        const PNG_END: &[u8] = b"IEND\xaeB`\x82";
+        // Stock Unreal Engine default black/white "U" icon — never use as a game's cover
+        const STOCK_UE_ICON_SHA256: &str = "2399dfb472a6c753447b847fbb144235145ca6507a60941b5295389c6fc45639";
+
+        let mut best: Option<(u32, Vec<u8>)> = None;
+        let mut pos = 0usize;
+        while let Some(rel_start) = bytes[pos..].windows(PNG_HDR.len()).position(|w| w == PNG_HDR) {
+            let start = pos + rel_start;
+            if let Some(rel_end) = bytes[start + PNG_HDR.len()..].windows(PNG_END.len()).position(|w| w == PNG_END) {
+                let end = start + PNG_HDR.len() + rel_end + PNG_END.len();
+                let slice = &bytes[start..end];
+                if slice.len() >= 128 && slice.len() <= 4 * 1024 * 1024 {
+                    use sha2::{Digest, Sha256};
+                    let hash = format!("{:x}", Sha256::digest(slice));
+                    if hash != STOCK_UE_ICON_SHA256 {
+                        if let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(slice)).with_guessed_format() {
+                            if let Ok((w, h)) = reader.into_dimensions() {
+                                if w >= 64 && h >= 64 {
+                                    let area = w.saturating_mul(h);
+                                    if best.as_ref().map_or(true, |(best_area, _)| area > *best_area) {
+                                        best = Some((area, slice.to_vec()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                pos = end;
+            } else {
+                break;
+            }
+        }
+        best.map(|(_, data)| data)
+    }
+
+    fn try_extract_local_exe_cover(
         &self,
+        actor: &str,
+        work: &Entity,
+        save_lock: &std::sync::Mutex<()>,
+    ) -> bool {
+        let mut exe_candidates: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(TypeSpecificMetadata::Game(g)) = work.as_work_metadata().and_then(|m| m.type_metadata) {
+            if let Some(ep) = g.executable_path {
+                let p = std::path::PathBuf::from(ep);
+                if p.is_file() {
+                    exe_candidates.push(p);
+                }
+            }
+        }
+        if let Ok(Some(summary)) = self.get_work_summary(&work.id) {
+            for asset in &summary.linked_assets {
+                if asset.kind == AssetKind::Directory {
+                    if let Some(ref raw_dir) = asset.path {
+                        let root = std::path::PathBuf::from(raw_dir);
+                        if root.is_dir() {
+                            let mut queue = vec![(root, 0usize)];
+                            while let Some((dir, depth)) = queue.pop() {
+                                if let Ok(rd) = std::fs::read_dir(&dir) {
+                                    for entry in rd.flatten() {
+                                        let p = entry.path();
+                                        if p.is_dir() && depth < 2 {
+                                            queue.push((p, depth + 1));
+                                        } else if p.is_file()
+                                            && p.extension()
+                                                .and_then(|e| e.to_str())
+                                                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                                        {
+                                            let lower = p
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase();
+                                            if !lower.contains("unins")
+                                                && !lower.contains("crash")
+                                                && !lower.contains("redist")
+                                                && !lower.contains("setup")
+                                            {
+                                                exe_candidates.push(p);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for exe in exe_candidates {
+            if let Some(png_bytes) = Self::extract_largest_png_from_exe(&exe) {
+                let _guard = save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if self
+                    .set_work_cover_from_bytes(actor, &work.id, &png_bytes, false, Some("local_exe_icon"))
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn download_and_set_work_cover_with_agent(
+        &self,
+        agent: &ureq::Agent,
         actor: &str,
         work_id: &str,
         url: &str,
         user_selected: bool,
+        save_lock: Option<&std::sync::Mutex<()>>,
     ) -> LoomaResult<Asset> {
-        let resp = ureq::get(url)
-            .timeout(std::time::Duration::from_secs(12))
+        let resp = agent
+            .get(url)
             .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
             .call()
             .map_err(|e| LoomaError::Validation(format!("Failed to fetch cover from URL: {e}")))?;
@@ -1124,11 +1506,74 @@ impl LoomaCore {
             "steam"
         } else if url.contains("bgm.tv") {
             "bangumi"
+        } else if url.contains("vndb.org") {
+            "vndb"
         } else {
             "online"
         };
 
+        let _guard = save_lock.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         self.set_work_cover_from_bytes(actor, work_id, &bytes, user_selected, Some(provider))
+    }
+
+    fn download_steam_cover_with_fallbacks_agent(
+        &self,
+        agent: &ureq::Agent,
+        actor: &str,
+        work_id: &str,
+        app_id_str: &str,
+        tiny_image: Option<&str>,
+        save_lock: Option<&std::sync::Mutex<()>>,
+    ) -> bool {
+        let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{app_id_str}/library_600x900.jpg");
+        if self
+            .download_and_set_work_cover_with_agent(agent, actor, work_id, &capsule_url, false, save_lock)
+            .is_ok()
+        {
+            return true;
+        }
+        let header_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{app_id_str}/header.jpg");
+        if self
+            .download_and_set_work_cover_with_agent(agent, actor, work_id, &header_url, false, save_lock)
+            .is_ok()
+        {
+            return true;
+        }
+        let cdn_header = format!("https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id_str}/header.jpg");
+        if self
+            .download_and_set_work_cover_with_agent(agent, actor, work_id, &cdn_header, false, save_lock)
+            .is_ok()
+        {
+            return true;
+        }
+        if let Some(hashed_header) = Self::fetch_steam_app_header_image(agent, app_id_str) {
+            if self
+                .download_and_set_work_cover_with_agent(agent, actor, work_id, &hashed_header, false, save_lock)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        if let Some(tiny) = tiny_image {
+            if self
+                .download_and_set_work_cover_with_agent(agent, actor, work_id, tiny, false, save_lock)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn download_and_set_work_cover(
+        &self,
+        actor: &str,
+        work_id: &str,
+        url: &str,
+        user_selected: bool,
+    ) -> LoomaResult<Asset> {
+        let agent = crate::http::external_agent(10);
+        self.download_and_set_work_cover_with_agent(&agent, actor, work_id, url, user_selected, None)
     }
 
     pub fn fetch_cover_candidates(
@@ -1140,10 +1585,11 @@ impl LoomaCore {
             .ok_or_else(|| LoomaError::NotFound(format!("Work '{work_id}' not found")))?;
         let work = &summary.entity;
         let mut candidates = Vec::new();
+        let agent = crate::http::external_agent(6);
 
         let explicit_term = search_term.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-        // 1. Check if term is a 16-hex Switch Title ID or work has switch activities
+        // 1. Check if term is a 16-hex Nintendo Switch Title ID (`01...`) or work has Switch activities
         let mut tids = Vec::new();
         if let Some(t) = explicit_term {
             if t.len() == 16 && t.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -1151,10 +1597,10 @@ impl LoomaCore {
             }
         }
         let activities = self.list_game_activities_for_work(work_id).unwrap_or_default();
-        for act in activities {
+        for act in &activities {
             if act.provider == "switch_nx" {
                 let upper = act.external_id.to_uppercase();
-                if upper.len() == 16 && !tids.contains(&upper) {
+                if upper.len() == 16 && upper.starts_with("01") && !tids.contains(&upper) {
                     tids.push(upper);
                 }
             }
@@ -1163,7 +1609,7 @@ impl LoomaCore {
         for tid in tids {
             let nlib_meta_url = format!("https://api.nlib.cc/nx/{tid}");
             let mut game_name = None;
-            if let Ok(resp) = ureq::get(&nlib_meta_url).timeout(std::time::Duration::from_secs(5)).call() {
+            if let Ok(resp) = agent.get(&nlib_meta_url).call() {
                 if resp.status() == 200 {
                     if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
                         if let Some(n) = val.get("name").and_then(|v| v.as_str()) {
@@ -1189,11 +1635,16 @@ impl LoomaCore {
             });
         }
 
-        // 2. Check Steam AppID from term or external references
+        // 2. Check Steam AppID from term, GameSpecificMeta, activities, or external references
         let mut appids = Vec::new();
         if let Some(t) = explicit_term {
             if t.chars().all(|c| c.is_ascii_digit()) && t.len() >= 3 && t.len() <= 9 {
                 appids.push(t.to_string());
+            }
+        }
+        if let Some(resolved_id) = self.resolve_work_steam_appid(work) {
+            if !appids.contains(&resolved_id) {
+                appids.push(resolved_id);
             }
         }
         for r in &summary.external_references {
@@ -1216,106 +1667,85 @@ impl LoomaCore {
                 aspect_ratio: "2:3".to_string(),
                 description: Some(format!("600×900 官方海报 | AppID: {appid}")),
             });
+            let header_url = Self::fetch_steam_app_header_image(&agent, &appid)
+                .unwrap_or_else(|| format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"));
             candidates.push(CoverCandidate {
                 provider: "steam".to_string(),
                 title: format!("{} (Steam 官方横幅)", work.title),
-                image_url: format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{appid}/header.jpg"),
+                image_url: header_url,
                 aspect_ratio: "landscape".to_string(),
                 description: Some(format!("Steam Header | AppID: {appid}")),
             });
         }
 
-        // 3. Online keyword search on Steam
+        // 3. Online keyword search across Steam (CN + US), Bangumi, and VNDB
         let query_text = explicit_term
             .map(|s| s.to_string())
-            .unwrap_or_else(|| Self::clean_game_title_for_search(&work.title));
+            .unwrap_or_else(|| {
+                Self::build_cover_search_queries(work)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| Self::clean_game_title_for_search(&work.title))
+            });
 
-        if query_text.len() >= 2 && !query_text.chars().all(|c| c.is_ascii_hexdigit()) {
-            let encoded = Self::percent_encode(&query_text);
-            let search_url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&cc=US");
-            if let Ok(resp) = ureq::get(&search_url).timeout(std::time::Duration::from_secs(6)).call() {
-                if resp.status() == 200 {
-                    if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                            for item in items.iter().take(6) {
-                                if let (Some(id), Some(name)) = (
-                                    item.get("id").and_then(|v| v.as_u64()),
-                                    item.get("name").and_then(|v| v.as_str()),
-                                ) {
-                                    let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
-                                    if !candidates.iter().any(|c| c.image_url == capsule_url) {
-                                        candidates.push(CoverCandidate {
-                                            provider: "steam".to_string(),
-                                            title: name.to_string(),
-                                            image_url: capsule_url,
-                                            aspect_ratio: "2:3".to_string(),
-                                            description: Some(format!("Steam 600×900 海报 | AppID: {id}")),
-                                        });
-                                    }
-                                    if let Some(tiny) = item.get("tiny_image").and_then(|v| v.as_str()) {
-                                        if !candidates.iter().any(|c| c.image_url == tiny) {
-                                            candidates.push(CoverCandidate {
-                                                provider: "steam".to_string(),
-                                                title: format!("{name} (横版封面)"),
-                                                image_url: tiny.to_string(),
-                                                aspect_ratio: "landscape".to_string(),
-                                                description: Some(format!("Steam 商店海报 | AppID: {id}")),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
+        if query_text.chars().count() >= 2 && !query_text.chars().all(|c| c.is_ascii_hexdigit()) {
+            for (id, name, tiny) in Self::search_steam_store(&agent, &query_text) {
+                let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
+                if !candidates.iter().any(|c| c.image_url == capsule_url) {
+                    candidates.push(CoverCandidate {
+                        provider: "steam".to_string(),
+                        title: name.clone(),
+                        image_url: capsule_url,
+                        aspect_ratio: "2:3".to_string(),
+                        description: Some(format!("Steam 600×900 海报 | AppID: {id}")),
+                    });
+                }
+                if let Some(tiny_url) = tiny {
+                    if !candidates.iter().any(|c| c.image_url == tiny_url) {
+                        candidates.push(CoverCandidate {
+                            provider: "steam".to_string(),
+                            title: format!("{name} (横版封面)"),
+                            image_url: tiny_url,
+                            aspect_ratio: "landscape".to_string(),
+                            description: Some(format!("Steam 商店海报 | AppID: {id}")),
+                        });
                     }
                 }
             }
-        }
 
-        // 3.1 Online search on Bangumi (covers console, retro, Nintendo, anime, indie games)
-        if query_text.len() >= 2 && !query_text.chars().all(|c| c.is_ascii_hexdigit()) {
-            let encoded_bgm = Self::percent_encode(&query_text);
-            let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded_bgm}?type=4");
-            if let Ok(resp) = ureq::get(&bgm_url)
-                .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
-                .timeout(std::time::Duration::from_secs(5))
-                .call()
-            {
-                if resp.status() == 200 {
-                    if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                        if let Some(list) = val.get("list").and_then(|v| v.as_array()) {
-                            for item in list.iter().take(6) {
-                                let name = item.get("name_cn").and_then(|v| v.as_str())
-                                    .filter(|s| !s.is_empty())
-                                    .or_else(|| item.get("name").and_then(|v| v.as_str()));
-                                let orig_name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                let img_url = item.get("images")
-                                    .and_then(|img| img.get("large").or_else(|| img.get("common")))
-                                    .and_then(|v| v.as_str());
+            for (orig_name, name_cn, secure_url) in Self::search_bangumi_covers(&agent, &query_text) {
+                if !candidates.iter().any(|c| c.image_url == secure_url) {
+                    let display = if !name_cn.is_empty() { name_cn.clone() } else { orig_name.clone() };
+                    let desc = if !orig_name.is_empty() && orig_name != display {
+                        format!("Bangumi 官方库 | 原名: {orig_name}")
+                    } else {
+                        "Bangumi 官方全平台库".to_string()
+                    };
+                    candidates.push(CoverCandidate {
+                        provider: "bangumi".to_string(),
+                        title: display,
+                        image_url: secure_url,
+                        aspect_ratio: "2:3".to_string(),
+                        description: Some(desc),
+                    });
+                }
+            }
 
-                                if let (Some(n), Some(u)) = (name, img_url) {
-                                    let secure_url = if u.starts_with("http://") {
-                                        u.replacen("http://", "https://", 1)
-                                    } else {
-                                        u.to_string()
-                                    };
-                                    if !candidates.iter().any(|c| c.image_url == secure_url) {
-                                        let desc = if !orig_name.is_empty() && orig_name != n {
-                                            format!("Bangumi 官方库 | 原名: {orig_name}")
-                                        } else {
-                                            "Bangumi 官方全平台库".to_string()
-                                        };
-                                        candidates.push(CoverCandidate {
-                                            provider: "bangumi".to_string(),
-                                            title: n.to_string(),
-                                            image_url: secure_url,
-                                            aspect_ratio: "2:3".to_string(),
-                                            description: Some(desc),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+            for (title, alt_title, vndb_url) in Self::search_vndb_covers(&agent, &query_text) {
+                if !candidates.iter().any(|c| c.image_url == vndb_url) {
+                    let display = if !alt_title.is_empty() { alt_title.clone() } else { title.clone() };
+                    let desc = if !title.is_empty() && title != display {
+                        format!("VNDB 视觉小说库 | {title}")
+                    } else {
+                        "VNDB 视觉小说库".to_string()
+                    };
+                    candidates.push(CoverCandidate {
+                        provider: "vndb".to_string(),
+                        title: display,
+                        image_url: vndb_url,
+                        aspect_ratio: "2:3".to_string(),
+                        description: Some(desc),
+                    });
                 }
             }
         }
@@ -1353,31 +1783,16 @@ impl LoomaCore {
                     }
 
                     if !analysis.canonical_title.trim().is_empty() {
-                        let encoded = Self::percent_encode(&analysis.canonical_title);
-                        let search_url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&cc=US");
-                        if let Ok(resp) = ureq::get(&search_url).timeout(std::time::Duration::from_secs(6)).call() {
-                            if resp.status() == 200 {
-                                if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                                    if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                                        for item in items.iter().take(4) {
-                                            if let (Some(id), Some(name)) = (
-                                                item.get("id").and_then(|v| v.as_u64()),
-                                                item.get("name").and_then(|v| v.as_str()),
-                                            ) {
-                                                let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
-                                                if !candidates.iter().any(|c| c.image_url == capsule_url) {
-                                                    candidates.push(CoverCandidate {
-                                                        provider: "steam".to_string(),
-                                                        title: format!("{} (AI 检索)", name),
-                                                        image_url: capsule_url,
-                                                        aspect_ratio: "2:3".to_string(),
-                                                        description: Some(format!("AI 匹配 Steam | AppID: {id}")),
-                                                    });
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                        for (id, name, _tiny) in Self::search_steam_store(&agent, &analysis.canonical_title) {
+                            let capsule_url = format!("https://shared.steamstatic.com/store_item_assets/steam/apps/{id}/library_600x900.jpg");
+                            if !candidates.iter().any(|c| c.image_url == capsule_url) {
+                                candidates.push(CoverCandidate {
+                                    provider: "steam".to_string(),
+                                    title: format!("{} (AI 检索)", name),
+                                    image_url: capsule_url,
+                                    aspect_ratio: "2:3".to_string(),
+                                    description: Some(format!("AI 匹配 Steam | AppID: {id}")),
+                                });
                             }
                         }
                     }
@@ -1388,219 +1803,281 @@ impl LoomaCore {
         Ok(candidates)
     }
 
+    fn match_single_game_cover(
+        &self,
+        agent: &ureq::Agent,
+        actor: &str,
+        work: &Entity,
+        ai_online: bool,
+        save_lock: &std::sync::Mutex<()>,
+    ) -> Option<String> {
+        let activities = self.list_game_activities_for_work(&work.id).unwrap_or_default();
+
+        // 1. Official Switch Title ID (`01...`; skip homebrew `024...`/`023...` TIDs on nlib)
+        let switch_tid = activities.iter().find_map(|act| {
+            if act.provider == "switch_nx" && act.external_id.len() == 16 {
+                let upper = act.external_id.to_uppercase();
+                if upper.starts_with("01") {
+                    Some(upper)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        });
+        if let Some(tid) = switch_tid {
+            let icon_url = format!("https://api.nlib.cc/nx/{tid}/icon");
+            if self
+                .download_and_set_work_cover_with_agent(agent, actor, &work.id, &icon_url, false, Some(save_lock))
+                .is_ok()
+            {
+                return Some(work.title.clone());
+            }
+        }
+
+        // 2. Known Steam AppID (`GameSpecificMeta.steam_appid`, `pc_save`/`pc_emu` activities, or Steam URL refs)
+        let mut known_steam_appid = self.resolve_work_steam_appid(work);
+        if known_steam_appid.is_none() {
+            if let Ok(Some(summary)) = self.get_work_summary(&work.id) {
+                known_steam_appid = summary.external_references.iter().find_map(|r| {
+                    if r.provider == "steam" || r.url.contains("store.steampowered.com/app/") {
+                        r.url
+                            .split("/app/")
+                            .nth(1)?
+                            .split('/')
+                            .next()
+                            .filter(|id| id.chars().all(|c| c.is_ascii_digit()) && !id.is_empty())
+                            .map(|s| s.to_string())
+                    } else {
+                        None
+                    }
+                });
+            }
+        }
+        if let Some(appid) = known_steam_appid {
+            if self.download_steam_cover_with_fallbacks_agent(agent, actor, &work.id, &appid, None, Some(save_lock)) {
+                return Some(work.title.clone());
+            }
+        }
+
+        let queries = Self::build_cover_search_queries(work);
+
+        // 3. Bilingual Steam Store search (`cc=CN&l=schinese`, fallback `cc=US`) with relevance guard
+        for q in &queries {
+            for (app_id, name, tiny) in Self::search_steam_store(agent, q) {
+                if !Self::titles_reasonably_match(q, &[name.as_str()]) {
+                    continue;
+                }
+                if self.download_steam_cover_with_fallbacks_agent(
+                    agent,
+                    actor,
+                    &work.id,
+                    &app_id.to_string(),
+                    tiny.as_deref(),
+                    Some(save_lock),
+                ) {
+                    return Some(work.title.clone());
+                }
+            }
+        }
+
+        // 4. VNDB Kana search (high-res covers for visual novels / Galgames, incl. 18+ entries)
+        for q in &queries {
+            for (v_title, v_alt, v_url) in Self::search_vndb_covers(agent, q) {
+                if !Self::titles_reasonably_match(q, &[v_title.as_str(), v_alt.as_str()]) {
+                    continue;
+                }
+                if self
+                    .download_and_set_work_cover_with_agent(agent, actor, &work.id, &v_url, false, Some(save_lock))
+                    .is_ok()
+                {
+                    return Some(format!("{} (VNDB)", work.title));
+                }
+            }
+        }
+
+        // 5. Bangumi official game search with strict relevance check
+        for q in &queries {
+            for (b_name, b_cn, b_url) in Self::search_bangumi_covers(agent, q) {
+                if !Self::titles_reasonably_match(q, &[b_name.as_str(), b_cn.as_str()]) {
+                    continue;
+                }
+                if self
+                    .download_and_set_work_cover_with_agent(agent, actor, &work.id, &b_url, false, Some(save_lock))
+                    .is_ok()
+                {
+                    return Some(format!("{} (Bangumi)", work.title));
+                }
+            }
+        }
+
+        // 6. Optional AI fallback (status checked ONCE per batch, never per game)
+        if ai_online {
+            if let Ok(analysis) = self.analyze_game_with_ai(&work.title, None, None, None) {
+                if let Some(appid) = &analysis.steam_appid {
+                    let id_clean = appid.trim();
+                    if id_clean.chars().all(|c| c.is_ascii_digit()) && !id_clean.is_empty() {
+                        if self.download_steam_cover_with_fallbacks_agent(agent, actor, &work.id, id_clean, None, Some(save_lock)) {
+                            return Some(format!("{} (AI -> {})", work.title, analysis.canonical_title));
+                        }
+                    }
+                }
+                if let Some(tid) = &analysis.switch_title_id {
+                    let upper = tid.trim().to_uppercase();
+                    if upper.len() == 16 && upper.chars().all(|c| c.is_ascii_hexdigit()) {
+                        let icon_url = format!("https://api.nlib.cc/nx/{upper}/icon");
+                        if self
+                            .download_and_set_work_cover_with_agent(agent, actor, &work.id, &icon_url, false, Some(save_lock))
+                            .is_ok()
+                        {
+                            return Some(format!("{} (AI Switch -> {})", work.title, analysis.canonical_title));
+                        }
+                    }
+                }
+                let mut ai_terms = Vec::new();
+                if !analysis.canonical_title.trim().is_empty() {
+                    ai_terms.push(analysis.canonical_title.trim().to_string());
+                }
+                if let Some(en) = &analysis.english_title {
+                    if !en.trim().is_empty() && !ai_terms.iter().any(|t| t == en.trim()) {
+                        ai_terms.push(en.trim().to_string());
+                    }
+                }
+                for term in &ai_terms {
+                    for (app_id, _name, tiny) in Self::search_steam_store(agent, term) {
+                        if self.download_steam_cover_with_fallbacks_agent(
+                            agent,
+                            actor,
+                            &work.id,
+                            &app_id.to_string(),
+                            tiny.as_deref(),
+                            Some(save_lock),
+                        ) {
+                            return Some(format!("{} (AI -> {})", work.title, analysis.canonical_title));
+                        }
+                    }
+                    for (_v_title, _v_alt, v_url) in Self::search_vndb_covers(agent, term) {
+                        if self
+                            .download_and_set_work_cover_with_agent(agent, actor, &work.id, &v_url, false, Some(save_lock))
+                            .is_ok()
+                        {
+                            return Some(format!("{} (VNDB -> {})", work.title, analysis.canonical_title));
+                        }
+                    }
+                    for (_b_name, _b_cn, b_url) in Self::search_bangumi_covers(agent, term) {
+                        if self
+                            .download_and_set_work_cover_with_agent(agent, actor, &work.id, &b_url, false, Some(save_lock))
+                            .is_ok()
+                        {
+                            return Some(format!("{} (Bangumi -> {})", work.title, analysis.canonical_title));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7. Local `.exe` high-resolution PNG icon fallback for unpackaged indie demos
+        if self.try_extract_local_exe_cover(actor, work, save_lock) {
+            return Some(format!("{} (本地图标)", work.title));
+        }
+
+        None
+    }
+
     pub fn batch_auto_match_game_covers(
         &self,
         actor: &str,
     ) -> LoomaResult<AutoMatchResult> {
+        self.batch_auto_match_game_covers_with_progress(actor, |_| {})
+    }
+
+    pub fn batch_auto_match_game_covers_with_progress<F>(
+        &self,
+        actor: &str,
+        on_progress: F,
+    ) -> LoomaResult<AutoMatchResult>
+    where
+        F: Fn(AutoMatchProgress) + Send + Sync,
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
         let all_works = self.list_works(Some("game"), None)?;
-        let mut matched_count = 0;
-        let mut skipped_count = 0;
-        let mut failed_count = 0;
-        let mut matched_titles = Vec::new();
-
+        let mut skipped_count = 0usize;
+        let mut missing = Vec::new();
         for work in all_works {
-            let meta = work.as_work_metadata();
-            if let Some(m) = &meta {
-                if m.cover_asset_id.is_some() {
-                    skipped_count += 1;
-                    continue;
-                }
+            let has_cover = work
+                .as_work_metadata()
+                .map_or(false, |m| m.cover_asset_id.is_some());
+            if has_cover {
+                skipped_count += 1;
+            } else {
+                missing.push(work);
             }
-
-            // 1. Try Switch Title ID
-            let activities = self.list_game_activities_for_work(&work.id).unwrap_or_default();
-            let switch_tid = activities.iter().find_map(|act| {
-                if act.provider == "switch_nx" && act.external_id.len() == 16 {
-                    Some(act.external_id.to_uppercase())
-                } else {
-                    None
-                }
-            });
-
-            if let Some(tid) = switch_tid {
-                let icon_url = format!("https://api.nlib.cc/nx/{tid}/icon");
-                if self.download_and_set_work_cover(actor, &work.id, &icon_url, false).is_ok() {
-                    matched_count += 1;
-                    matched_titles.push(work.title.clone());
-                    continue;
-                }
-            }
-
-            // 2. Try Steam AppID from External Reference
-            let summary = self.get_work_summary(&work.id).ok().flatten();
-            let steam_appid = summary.as_ref().and_then(|s| {
-                s.external_references.iter().find_map(|r| {
-                    if r.provider == "steam" {
-                        r.url.split("/app/").nth(1)?.split('/').next().map(|s| s.to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
-
-            if let Some(appid) = steam_appid {
-                if self.download_steam_cover_with_fallbacks(actor, &work.id, &appid, None) {
-                    matched_count += 1;
-                    matched_titles.push(work.title.clone());
-                    continue;
-                }
-            }
-
-            // 3. Try Auto Search on Steam by cleaned title
-            let cleaned = Self::clean_game_title_for_search(&work.title);
-            if cleaned.len() >= 2 {
-                let encoded = Self::percent_encode(&cleaned);
-                let search_url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&cc=US");
-                let mut found = false;
-                if let Ok(resp) = ureq::get(&search_url).timeout(std::time::Duration::from_secs(5)).call() {
-                    if resp.status() == 200 {
-                        if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                            if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                                if let Some(first) = items.first() {
-                                    if let Some(app_id) = first.get("id").and_then(|v| v.as_u64()) {
-                                        let tiny = first.get("tiny_image").and_then(|v| v.as_str());
-                                        if self.download_steam_cover_with_fallbacks(actor, &work.id, &app_id.to_string(), tiny) {
-                                            matched_count += 1;
-                                            matched_titles.push(work.title.clone());
-                                            found = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if found {
-                    continue;
-                }
-            }
-
-            // 4. Try AI-Assisted Matching for messy/obscure names if AI service is online
-            let mut ai_matched = false;
-            let ai_status = self.check_ai_service_status(None, None);
-            if ai_status.online {
-                if let Ok(analysis) = self.analyze_game_with_ai(&work.title, None, None, None) {
-                    // 4.1 Try Steam AppID from AI
-                    if let Some(appid) = &analysis.steam_appid {
-                        let id_clean = appid.trim();
-                        if id_clean.chars().all(|c| c.is_ascii_digit()) && !id_clean.is_empty() {
-                            if self.download_steam_cover_with_fallbacks(actor, &work.id, id_clean, None) {
-                                matched_count += 1;
-                                matched_titles.push(format!("{} (AI -> {})", work.title, analysis.canonical_title));
-                                ai_matched = true;
-                            }
-                        }
-                    }
-
-                    // 4.2 Try Switch Title ID from AI
-                    if !ai_matched {
-                        if let Some(tid) = &analysis.switch_title_id {
-                            let upper = tid.trim().to_uppercase();
-                            if upper.len() == 16 && upper.chars().all(|c| c.is_ascii_hexdigit()) {
-                                let icon_url = format!("https://api.nlib.cc/nx/{upper}/icon");
-                                if self.download_and_set_work_cover(actor, &work.id, &icon_url, false).is_ok() {
-                                    matched_count += 1;
-                                    matched_titles.push(format!("{} (AI Switch -> {})", work.title, analysis.canonical_title));
-                                    ai_matched = true;
-                                }
-                            }
-                        }
-                    }
-
-                    // 4.3 Try searching Steam for canonical title or English title from AI
-                    if !ai_matched {
-                        let mut terms = Vec::new();
-                        if !analysis.canonical_title.trim().is_empty() {
-                            terms.push(analysis.canonical_title.trim());
-                        }
-                        if let Some(en) = &analysis.english_title {
-                            if !en.trim().is_empty() && !terms.contains(&en.trim()) {
-                                terms.push(en.trim());
-                            }
-                        }
-
-                        for term in terms {
-                            let encoded = Self::percent_encode(term);
-                            let search_url = format!("https://store.steampowered.com/api/storesearch/?term={encoded}&cc=US");
-                            if let Ok(resp) = ureq::get(&search_url).timeout(std::time::Duration::from_secs(5)).call() {
-                                if resp.status() == 200 {
-                                    if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                                        if let Some(items) = val.get("items").and_then(|v| v.as_array()) {
-                                            if let Some(first) = items.first() {
-                                                if let Some(app_id) = first.get("id").and_then(|v| v.as_u64()) {
-                                                    let tiny = first.get("tiny_image").and_then(|v| v.as_str());
-                                                    if self.download_steam_cover_with_fallbacks(actor, &work.id, &app_id.to_string(), tiny) {
-                                                        matched_count += 1;
-                                                        matched_titles.push(format!("{} (AI -> {})", work.title, analysis.canonical_title));
-                                                        ai_matched = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 4.4 Try searching Bangumi for canonical or English title from AI (for Nintendo, console, retro)
-                    if !ai_matched {
-                        let mut terms = Vec::new();
-                        if !analysis.canonical_title.trim().is_empty() {
-                            terms.push(analysis.canonical_title.trim());
-                        }
-                        if let Some(en) = &analysis.english_title {
-                            if !en.trim().is_empty() && !terms.contains(&en.trim()) {
-                                terms.push(en.trim());
-                            }
-                        }
-
-                        for term in terms {
-                            let encoded_bgm = Self::percent_encode(term);
-                            let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded_bgm}?type=4");
-                            if let Ok(resp) = ureq::get(&bgm_url)
-                                .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
-                                .timeout(std::time::Duration::from_secs(5))
-                                .call()
-                            {
-                                if resp.status() == 200 {
-                                    if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
-                                        if let Some(list) = val.get("list").and_then(|v| v.as_array()) {
-                                            if let Some(first) = list.first() {
-                                                if let Some(img_url) = first.get("images")
-                                                    .and_then(|img| img.get("large").or_else(|| img.get("common")))
-                                                    .and_then(|v| v.as_str())
-                                                {
-                                                    let secure_url = if img_url.starts_with("http://") {
-                                                        img_url.replacen("http://", "https://", 1)
-                                                    } else {
-                                                        img_url.to_string()
-                                                    };
-                                                    if self.download_and_set_work_cover(actor, &work.id, &secure_url, false).is_ok() {
-                                                        matched_count += 1;
-                                                        matched_titles.push(format!("{} (Bangumi -> {})", work.title, analysis.canonical_title));
-                                                        ai_matched = true;
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if ai_matched {
-                continue;
-            }
-
-            failed_count += 1;
         }
 
+        let total = missing.len();
+        if total == 0 {
+            return Ok(AutoMatchResult {
+                matched_count: 0,
+                skipped_count,
+                failed_count: 0,
+                matched_titles: Vec::new(),
+            });
+        }
+
+        // Probe local AI proxy ONCE upfront (250ms TCP check) rather than repeating per game
+        let ai_online = self.check_ai_service_status(None, None).online;
+        let next_idx = AtomicUsize::new(0);
+        let save_lock = Mutex::new(());
+        let state_lock = Mutex::new((0usize, 0usize, 0usize, Vec::<String>::new()));
+
+        let worker_count = total.min(4);
+        std::thread::scope(|s| {
+            for _ in 0..worker_count {
+                s.spawn(|| {
+                    let agent = crate::http::external_agent(6);
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                        if idx >= total {
+                            break;
+                        }
+                        let work = &missing[idx];
+                        let matched_opt = self.match_single_game_cover(
+                            &agent,
+                            actor,
+                            work,
+                            ai_online,
+                            &save_lock,
+                        );
+
+                        let progress = {
+                            let mut st = state_lock.lock().unwrap();
+                            st.0 += 1;
+                            if let Some(title) = matched_opt {
+                                st.1 += 1;
+                                st.3.push(title);
+                            } else {
+                                st.2 += 1;
+                            }
+                            AutoMatchProgress {
+                                current: st.0,
+                                total,
+                                work_id: work.id.clone(),
+                                title: work.title.clone(),
+                                matched_count: st.1,
+                                failed_count: st.2,
+                                skipped_count,
+                            }
+                        };
+                        on_progress(progress);
+                    }
+                });
+            }
+        });
+
+        let (_, matched_count, failed_count, matched_titles) = state_lock.into_inner().unwrap();
         Ok(AutoMatchResult {
             matched_count,
             skipped_count,
@@ -2617,6 +3094,303 @@ impl LoomaCore {
         Ok(entity)
     }
 
+    /// Update explicit platforms on a Game Work entity while preserving other GameSpecificMeta fields
+    pub fn update_work_platforms(
+        &self,
+        actor: &str,
+        entity_id: &str,
+        platforms: Vec<String>,
+    ) -> LoomaResult<Entity> {
+        let entity = self.get_entity(entity_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Work entity not found: {entity_id}")))?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut cleaned = Vec::new();
+        for p in platforms {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen.insert(trimmed.to_lowercase()) {
+                cleaned.push(trimmed.to_string());
+            }
+        }
+
+        let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(existing)) => existing,
+            _ => GameSpecificMeta::default(),
+        };
+        game_meta.platform = if cleaned.is_empty() { None } else { Some(cleaned) };
+
+        self.update_work_type_metadata(actor, entity_id, Some(TypeSpecificMetadata::Game(game_meta)))
+    }
+
+    /// Update PC-specific launch & save configuration on a Game Work while preserving platforms and studio fields.
+    pub fn update_work_pc_config(
+        &self,
+        actor: &str,
+        entity_id: &str,
+        steam_appid: Option<String>,
+        executable_path: Option<String>,
+        save_path: Option<String>,
+    ) -> LoomaResult<Entity> {
+        let entity = self.get_entity(entity_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Work entity not found: {entity_id}")))?;
+
+        let clean_opt = |opt: Option<String>| -> Option<String> {
+            opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        };
+
+        let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(existing)) => existing,
+            _ => GameSpecificMeta::default(),
+        };
+        game_meta.steam_appid = clean_opt(steam_appid);
+        game_meta.executable_path = clean_opt(executable_path);
+        game_meta.save_path = clean_opt(save_path);
+
+        self.update_work_type_metadata(actor, entity_id, Some(TypeSpecificMetadata::Game(game_meta)))
+    }
+
+    pub fn resolve_work_platform_bucket(
+        &self,
+        work: &Entity,
+        all_activities: &[GameActivityRecord],
+    ) -> std::collections::HashSet<String> {
+        let mut bucket = std::collections::HashSet::new();
+        let norm_plat = |raw: &str| -> String {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.contains("switch") || lower == "ns" {
+                "switch".to_string()
+            } else if lower == "pc" || lower.contains("windows") || lower == "steam" {
+                "pc".to_string()
+            } else {
+                lower
+            }
+        };
+
+        if let Some(TypeSpecificMetadata::Game(g)) = work.as_work_metadata().and_then(|m| m.type_metadata) {
+            if let Some(plats) = g.platform {
+                for p in plats {
+                    let n = norm_plat(&p);
+                    if !n.is_empty() {
+                        bucket.insert(n);
+                    }
+                }
+            }
+            if g.steam_appid.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || g.executable_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+                || g.save_path.as_deref().is_some_and(|s| !s.trim().is_empty())
+            {
+                bucket.insert("pc".to_string());
+            }
+        }
+
+        for act in all_activities {
+            if act.work_id != work.id {
+                continue;
+            }
+            match act.provider.as_str() {
+                "switch_nx" => {
+                    bucket.insert("switch".to_string());
+                }
+                "pc_save" | "pc_emu" | "pc_local" | "steam" => {
+                    bucket.insert("pc".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        if bucket.is_empty() {
+            if let Ok(rels) = self.list_relations_for_item(&work.id) {
+                for rel in rels {
+                    let target_id = if rel.source_id == work.id {
+                        &rel.target_id
+                    } else {
+                        &rel.source_id
+                    };
+                    if let Ok(Some(asset)) = self.repo.get_asset_by_id(target_id) {
+                        if asset.kind == AssetKind::Directory {
+                            bucket.insert("pc".to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        bucket
+    }
+
+    /// Merges duplicate works that belong to the same platform (e.g. PC+PC or Switch+Switch).
+    /// Refuses cross-platform merges so PC and Switch libraries stay strictly separated.
+    pub fn merge_same_platform_works(
+        &self,
+        actor: &str,
+        keep_id: &str,
+        drop_id: &str,
+    ) -> LoomaResult<Entity> {
+        if keep_id == drop_id {
+            return Err(LoomaError::Validation("Cannot merge a work into itself".to_string()));
+        }
+
+        let keep = self
+            .get_entity(keep_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Keep work not found: {keep_id}")))?;
+        let drop = self
+            .get_entity(drop_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Drop work not found: {drop_id}")))?;
+
+        let all_acts = self.list_all_game_activities()?;
+        let keep_plats = self.resolve_work_platform_bucket(&keep, &all_acts);
+        let drop_plats = self.resolve_work_platform_bucket(&drop, &all_acts);
+
+        if !keep_plats.is_empty() && !drop_plats.is_empty() && keep_plats.is_disjoint(&drop_plats) {
+            return Err(LoomaError::Validation(format!(
+                "Refusing to merge works from different platforms: {:?} vs {:?}",
+                keep_plats, drop_plats
+            )));
+        }
+
+        // 1. Migrate relations onto keep_id
+        for rel in self.list_relations_for_item(drop_id)? {
+            let new_src = if rel.source_id == drop_id {
+                keep_id.to_string()
+            } else {
+                rel.source_id.clone()
+            };
+            let new_tgt = if rel.target_id == drop_id {
+                keep_id.to_string()
+            } else {
+                rel.target_id.clone()
+            };
+            if new_src != new_tgt {
+                let migrated = Relation {
+                    id: format!("rel_{}", &Uuid::new_v4().to_string()[..8]),
+                    source_id: new_src,
+                    source_type: rel.source_type.clone(),
+                    relation_type: rel.relation_type.clone(),
+                    target_id: new_tgt,
+                    target_type: rel.target_type.clone(),
+                    metadata: rel.metadata.clone(),
+                    created_at: Utc::now(),
+                };
+                self.create_relation(actor, &migrated)?;
+            }
+            let _ = self.delete_relation(actor, &rel.id)?;
+        }
+
+        // 2. Migrate collection memberships
+        for col in self.list_collections()? {
+            let items = self.list_collection_items(&col.id)?;
+            if items.iter().any(|it| it.item_id == drop_id) {
+                let _ = self.add_item_to_collection(actor, &col.id, keep_id, "entity");
+                let _ = self.remove_item_from_collection(actor, &col.id, drop_id)?;
+            }
+        }
+
+        // 3. Migrate game activity records
+        for mut act in self.list_game_activities_for_work(drop_id)? {
+            act.work_id = keep_id.to_string();
+            act.updated_at = Utc::now();
+            self.upsert_game_activity(&act)?;
+        }
+
+        // 4. Migrate external references
+        for mut ext_ref in self.list_external_references(Some(drop_id))? {
+            ext_ref.entity_id = Some(keep_id.to_string());
+            ext_ref.updated_at = Utc::now();
+            self.update_external_reference(actor, &ext_ref)?;
+        }
+
+        // 5. Migrate experiences / footprints
+        for mut exp in self.list_experiences_for_work(drop_id)? {
+            exp.subject_id = keep_id.to_string();
+            exp.updated_at = Utc::now();
+            self.update_experience(actor, &exp)?;
+        }
+
+        // 6. Merge aliases & metadata onto keep_id
+        let keep_meta = keep.as_work_metadata().unwrap_or_default();
+        let drop_meta = drop.as_work_metadata().unwrap_or_default();
+
+        let mut merged_aliases = keep_meta.aliases.clone();
+        let drop_trimmed = drop.title.trim().to_string();
+        if !drop_trimmed.is_empty()
+            && !drop_trimmed.eq_ignore_ascii_case("all")
+            && !drop_trimmed.eq_ignore_ascii_case(keep.title.trim())
+            && !merged_aliases.iter().any(|a| a.eq_ignore_ascii_case(&drop_trimmed))
+        {
+            merged_aliases.push(drop_trimmed);
+        }
+        for al in &drop_meta.aliases {
+            let trimmed = al.trim();
+            if !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case(keep.title.trim())
+                && !merged_aliases.iter().any(|a| a.eq_ignore_ascii_case(trimmed))
+            {
+                merged_aliases.push(trimmed.to_string());
+            }
+        }
+        if merged_aliases != keep_meta.aliases {
+            self.update_work_aliases(actor, keep_id, merged_aliases)?;
+        }
+
+        let mut g_keep = match keep_meta.type_metadata {
+            Some(TypeSpecificMetadata::Game(g)) => g,
+            _ => GameSpecificMeta::default(),
+        };
+        if let Some(TypeSpecificMetadata::Game(g_drop)) = drop_meta.type_metadata {
+            let mut plats = g_keep.platform.unwrap_or_default();
+            if let Some(dp) = g_drop.platform {
+                for p in dp {
+                    if !plats.iter().any(|existing| existing.eq_ignore_ascii_case(&p)) {
+                        plats.push(p);
+                    }
+                }
+            }
+            g_keep.platform = if plats.is_empty() { None } else { Some(plats) };
+            if g_keep.developer.is_none() {
+                g_keep.developer = g_drop.developer;
+            }
+            if g_keep.publisher.is_none() {
+                g_keep.publisher = g_drop.publisher;
+            }
+            if g_keep.engine.is_none() {
+                g_keep.engine = g_drop.engine;
+            }
+            if g_keep.steam_appid.is_none() {
+                g_keep.steam_appid = g_drop.steam_appid;
+            }
+            if g_keep.executable_path.is_none() {
+                g_keep.executable_path = g_drop.executable_path;
+            }
+            if g_keep.save_path.is_none() {
+                g_keep.save_path = g_drop.save_path;
+            }
+            self.update_work_type_metadata(actor, keep_id, Some(TypeSpecificMetadata::Game(g_keep)))?;
+        }
+
+        if keep_meta.cover_asset_id.is_none() {
+            if let Some(cov_id) = drop_meta.cover_asset_id {
+                self.update_work_cover_asset(actor, keep_id, Some(cov_id))?;
+            }
+        }
+
+        self.delete_entity(actor, drop_id)?;
+        self.record_audit(
+            actor,
+            "work.merge",
+            "entity",
+            keep_id,
+            "success",
+            json!({ "keep_id": keep_id, "dropped_id": drop_id, "dropped_title": drop.title }),
+        )?;
+
+        self.get_entity(keep_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Merged work missing: {keep_id}")))
+    }
+
     pub fn link_work_memory(
         &self,
         actor: &str,
@@ -3348,6 +4122,10 @@ impl LoomaCore {
     }
 
     // --- Game Activity / Playtime Records ---
+    pub fn list_all_game_activities(&self) -> LoomaResult<Vec<GameActivityRecord>> {
+        self.repo.list_all_game_activities()
+    }
+
     pub fn list_game_activities_for_work(&self, work_id: &str) -> LoomaResult<Vec<GameActivityRecord>> {
         self.repo.list_game_activities_for_work(work_id)
     }
@@ -3362,6 +4140,723 @@ impl LoomaCore {
 
     pub fn delete_game_activity(&self, id: &str) -> LoomaResult<bool> {
         self.repo.delete_game_activity(id)
+    }
+
+    // --- PC Offline Saves, Achievements & Launch Session Timing ---
+
+    pub fn steam_achievement_cache_dir(&self) -> LoomaResult<std::path::PathBuf> {
+        let vault_info = self.get_vault_info()?;
+        let dir = if vault_info.vault_path.as_os_str() == ":memory:" {
+            std::env::temp_dir().join("looma_test_cache").join("steam_achievements")
+        } else {
+            vault_info.vault_path.join(".looma").join("cache").join("steam_achievements")
+        };
+        Ok(dir)
+    }
+
+    fn resolve_work_steam_appid(&self, entity: &Entity) -> Option<String> {
+        if let Some(TypeSpecificMetadata::Game(g)) = entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            if let Some(id) = g.steam_appid {
+                let trimmed = id.trim().to_string();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+        if let Ok(acts) = self.list_game_activities_for_work(&entity.id) {
+            for act in acts {
+                if matches!(act.provider.as_str(), "pc_save" | "pc_emu" | "steam")
+                    && !act.external_id.trim().is_empty()
+                    && act.external_id.chars().all(|c| c.is_ascii_digit())
+                {
+                    return Some(act.external_id);
+                }
+            }
+        }
+        let lower = entity.title.to_lowercase();
+        let orig_lower = entity
+            .as_work_metadata()
+            .and_then(|m| m.original_title)
+            .unwrap_or_default()
+            .to_lowercase();
+        if lower.contains("艾尔登法环") || lower.contains("elden ring") || orig_lower.contains("elden ring") {
+            return Some("1245620".to_string());
+        }
+        None
+    }
+
+    pub fn find_work_by_steam_appid(&self, appid: &str) -> LoomaResult<Option<Entity>> {
+        let works = self.list_works(Some("game"), None)?;
+        for w in &works {
+            if let Some(TypeSpecificMetadata::Game(g)) = w.as_work_metadata().and_then(|m| m.type_metadata) {
+                if g.steam_appid.as_deref() == Some(appid) {
+                    return Ok(Some(w.clone()));
+                }
+            }
+        }
+        let all_acts = self.list_all_game_activities()?;
+        for act in all_acts {
+            if act.external_id == appid && matches!(act.provider.as_str(), "pc_save" | "pc_emu" | "steam") {
+                if let Some(found) = works.iter().find(|w| w.id == act.work_id) {
+                    return Ok(Some(found.clone()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn preview_pc_offline_sync(&self, fetch_online_meta: bool) -> LoomaResult<PcOfflineSyncPreview> {
+        use std::collections::{BTreeMap, HashSet};
+
+        struct MergedRaw {
+            appid: String,
+            sources: Vec<String>,
+            achievements: Vec<UnlockedAchievement>,
+            emu_playtime: u64,
+            save: Option<ParsedPcSave>,
+            last_played_at: Option<chrono::DateTime<Utc>>,
+        }
+
+        let mut merged: BTreeMap<String, MergedRaw> = BTreeMap::new();
+
+        for emu in scan_offline_steam_emulators() {
+            let entry = merged.entry(emu.appid.clone()).or_insert_with(|| MergedRaw {
+                appid: emu.appid.clone(),
+                sources: Vec::new(),
+                achievements: Vec::new(),
+                emu_playtime: 0,
+                save: None,
+                last_played_at: None,
+            });
+            for src in emu.emulators {
+                if !entry.sources.contains(&src) {
+                    entry.sources.push(src);
+                }
+            }
+            entry.achievements = emu.achievements;
+            entry.emu_playtime = entry.emu_playtime.max(emu.playtime_seconds);
+            if let Some(dt) = emu.last_modified_at {
+                entry.last_played_at = Some(entry.last_played_at.map_or(dt, |cur| cur.max(dt)));
+            }
+        }
+
+        for save in scan_known_pc_saves() {
+            let appid = save.steam_appid.clone();
+            let entry = merged.entry(appid.clone()).or_insert_with(|| MergedRaw {
+                appid,
+                sources: Vec::new(),
+                achievements: Vec::new(),
+                emu_playtime: 0,
+                save: None,
+                last_played_at: None,
+            });
+            let save_tag = std::path::Path::new(&save.save_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("LocalSave")
+                .to_string();
+            if !entry.sources.contains(&save_tag) {
+                entry.sources.insert(0, save_tag);
+            }
+            if let Some(dt) = save.last_modified_at {
+                entry.last_played_at = Some(entry.last_played_at.map_or(dt, |cur| cur.max(dt)));
+            }
+            entry.save = Some(save);
+        }
+
+        let cache_dir = self.steam_achievement_cache_dir()?;
+        let existing_works = self.list_works(Some("game"), None)?;
+        let all_activities = self.list_all_game_activities()?;
+
+        let mut candidates = Vec::new();
+        let mut matched_count = 0usize;
+        let mut new_count = 0usize;
+
+        for (_, raw) in merged {
+            let playtime_seconds = raw
+                .save
+                .as_ref()
+                .map(|s| s.playtime_seconds)
+                .unwrap_or(0)
+                .max(raw.emu_playtime);
+            let unlocked_achievements = raw.achievements.len();
+            if unlocked_achievements == 0 && playtime_seconds == 0 && raw.save.is_none() {
+                continue;
+            }
+
+            let schema = get_or_fetch_steam_schema(&cache_dir, &raw.appid, fetch_online_meta);
+            let resolved_all = resolve_achievements(&raw.achievements, schema.as_ref());
+            let recent_achievements: Vec<ResolvedAchievement> = resolved_all
+                .into_iter()
+                .filter(|a| a.achieved)
+                .take(8)
+                .collect();
+
+            let title = schema
+                .as_ref()
+                .and_then(|s| s.game_name.clone())
+                .or_else(|| raw.save.as_ref().map(|s| s.title_hint.clone()))
+                .unwrap_or_else(|| format!("Steam Game {}", raw.appid));
+
+            let total_achievements = schema
+                .as_ref()
+                .map(|s| s.total_count)
+                .filter(|&c| c > 0);
+
+            // Match existing work
+            let mut match_status = SwitchGameMatchStatus::NewGame;
+            let mut matched_work_id: Option<String> = None;
+            let mut matched_work_title: Option<String> = None;
+
+            // 1. Direct steam_appid match on GameSpecificMeta
+            if let Some(w) = existing_works.iter().find(|w| {
+                matches!(
+                    w.as_work_metadata().and_then(|m| m.type_metadata),
+                    Some(TypeSpecificMetadata::Game(ref g)) if g.steam_appid.as_deref() == Some(raw.appid.as_str())
+                )
+            }) {
+                match_status = SwitchGameMatchStatus::ExactMapped;
+                matched_work_id = Some(w.id.clone());
+                matched_work_title = Some(w.title.clone());
+            } else if let Some(act) = all_activities.iter().find(|a| {
+                a.external_id == raw.appid && matches!(a.provider.as_str(), "pc_save" | "pc_emu" | "steam")
+            }) {
+                if let Some(w) = existing_works.iter().find(|w| w.id == act.work_id) {
+                    match_status = SwitchGameMatchStatus::ExactMapped;
+                    matched_work_id = Some(w.id.clone());
+                    matched_work_title = Some(w.title.clone());
+                }
+            }
+
+            if matched_work_id.is_none() {
+                let mut candidate_names = HashSet::new();
+                candidate_names.insert(title.trim().to_lowercase());
+                if let Some(ref s) = raw.save {
+                    candidate_names.insert(s.title_hint.trim().to_lowercase());
+                }
+                if let Some(ref sc) = schema {
+                    if let Some(ref gn) = sc.game_name {
+                        candidate_names.insert(gn.trim().to_lowercase());
+                    }
+                }
+                let candidate_vec: Vec<String> = candidate_names.iter().cloned().collect();
+
+                if let Some(w) = existing_works.iter().find(|w| {
+                    // Never auto-match a Switch-only work when syncing PC games
+                    let plats = self.resolve_work_platform_bucket(w, &all_activities);
+                    if plats.contains("switch") && !plats.contains("pc") {
+                        return false;
+                    }
+
+                    let mut work_names = vec![w.title.clone()];
+                    if let Some(meta) = w.as_work_metadata() {
+                        if let Some(ref orig) = meta.original_title {
+                            work_names.push(orig.clone());
+                        }
+                        work_names.extend(meta.aliases.clone());
+                    }
+                    if let Ok(rels) = self.list_relations_for_item(&w.id) {
+                        for rel in rels {
+                            let asset_id = if rel.source_id == w.id { &rel.target_id } else { &rel.source_id };
+                            if let Ok(Some(asset)) = self.repo.get_asset_by_id(asset_id) {
+                                if asset.kind == AssetKind::Directory {
+                                    if let Some(ref dir_path) = asset.path {
+                                        let p = std::path::Path::new(dir_path);
+                                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                                            work_names.push(fname.to_string());
+                                        }
+                                        if let Ok(rd) = std::fs::read_dir(p) {
+                                            for sub in rd.flatten().take(4) {
+                                                if sub.path().is_dir() {
+                                                    work_names.push(sub.file_name().to_string_lossy().to_string());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    work_names.iter().any(|raw_wn| {
+                        let lower = raw_wn.trim().to_lowercase();
+                        if candidate_names.contains(&lower) {
+                            return true;
+                        }
+                        let cleaned_wn = Self::clean_game_title_for_search(raw_wn);
+                        let wn_refs = [cleaned_wn.as_str()];
+                        candidate_vec.iter().any(|cn| {
+                            let cleaned_cn = Self::clean_game_title_for_search(cn);
+                            Self::titles_reasonably_match(&cleaned_cn, &wn_refs)
+                        })
+                    })
+                }) {
+                    match_status = SwitchGameMatchStatus::SuggestedMatch;
+                    matched_work_id = Some(w.id.clone());
+                    matched_work_title = Some(w.title.clone());
+                }
+            }
+
+            if matches!(match_status, SwitchGameMatchStatus::NewGame) {
+                new_count += 1;
+            } else {
+                matched_count += 1;
+            }
+
+            candidates.push(PcOfflineGameCandidate {
+                appid: raw.appid,
+                title,
+                sources: raw.sources,
+                playtime_seconds,
+                playtime_hours: (playtime_seconds as f64) / 3600.0,
+                save_path: raw.save.as_ref().map(|s| s.save_path.clone()),
+                save_summary: raw.save.as_ref().map(|s| s.summary_label.clone()),
+                unlocked_achievements,
+                total_achievements,
+                recent_achievements,
+                last_played_at: raw.last_played_at,
+                match_status,
+                matched_work_id,
+                matched_work_title,
+            });
+        }
+
+        candidates.sort_by(|a, b| {
+            b.playtime_seconds
+                .cmp(&a.playtime_seconds)
+                .then_with(|| b.unlocked_achievements.cmp(&a.unlocked_achievements))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        let total_found = candidates.len();
+        Ok(PcOfflineSyncPreview {
+            candidates,
+            total_found,
+            matched_count,
+            new_count,
+        })
+    }
+
+    pub fn commit_pc_offline_sync(
+        &self,
+        actor: &str,
+        items: &[PcOfflineSyncItemDecision],
+    ) -> LoomaResult<PcOfflineSyncOutcome> {
+        let mut synced_records = 0usize;
+        let mut created_works = 0usize;
+        let mut updated_works = 0usize;
+        let mut skipped = 0usize;
+        let now = Utc::now();
+
+        for item in items {
+            let (work_id, mut entity) = match &item.action {
+                SwitchImportAction::Skip => {
+                    skipped += 1;
+                    continue;
+                }
+                SwitchImportAction::CreateNewWork { title } => {
+                    let created = self.create_work(
+                        actor,
+                        title,
+                        WorkType::Game,
+                        RecordStatus::InProgress,
+                        None,
+                        None,
+                    )?;
+                    created_works += 1;
+                    (created.id.clone(), created)
+                }
+                SwitchImportAction::LinkExistingWork { work_id } => {
+                    let found = self.get_entity(work_id)?
+                        .ok_or_else(|| LoomaError::NotFound(format!("Target work not found: {work_id}")))?;
+                    updated_works += 1;
+                    (found.id.clone(), found)
+                }
+            };
+
+            // Preserve existing GameSpecificMeta fields while ensuring PC tag, steam_appid, and save_path
+            let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+                Some(TypeSpecificMetadata::Game(existing)) => existing,
+                _ => GameSpecificMeta::default(),
+            };
+            let mut plats = game_meta.platform.unwrap_or_default();
+            if !plats.iter().any(|p| p.eq_ignore_ascii_case("pc")) {
+                plats.push("PC".to_string());
+            }
+            game_meta.platform = Some(plats);
+            if !item.appid.trim().is_empty() {
+                game_meta.steam_appid = Some(item.appid.trim().to_string());
+            }
+            if let Some(ref sp) = item.save_path {
+                if !sp.trim().is_empty() {
+                    game_meta.save_path = Some(sp.trim().to_string());
+                }
+            }
+            entity = self.update_work_type_metadata(actor, &work_id, Some(TypeSpecificMetadata::Game(game_meta)))?;
+
+            // Upsert save / playtime record if save parsed or playtime > 0
+            if item.save_summary.is_some() || item.playtime_seconds > 0 {
+                let existing = self.get_game_activity("pc_save", "local_save", &item.appid)?;
+                let (rec_id, peak_seen, first_played) = match existing {
+                    Some(prev) => (
+                        prev.id,
+                        prev.peak_seen_seconds.max(item.playtime_seconds),
+                        prev.first_played_at,
+                    ),
+                    None => (
+                        format!("act_{}", &Uuid::new_v4().to_string()[..8]),
+                        item.playtime_seconds,
+                        item.last_played_at,
+                    ),
+                };
+                let label = item
+                    .save_summary
+                    .as_ref()
+                    .map(|s| format!("PC 存档 ({s})"))
+                    .unwrap_or_else(|| "PC 离线记录".to_string());
+
+                self.upsert_game_activity(&GameActivityRecord {
+                    id: rec_id,
+                    work_id: work_id.clone(),
+                    provider: "pc_save".to_string(),
+                    source_key: "local_save".to_string(),
+                    external_id: item.appid.clone(),
+                    source_label: Some(label),
+                    title_hint: Some(item.title.clone()),
+                    playtime_seconds: item.playtime_seconds,
+                    peak_seen_seconds: peak_seen,
+                    launch_count: None,
+                    first_played_at: first_played,
+                    last_played_at: item.last_played_at.or(Some(now)),
+                    source_exported_at: None,
+                    last_import_sha256: None,
+                    updated_at: now,
+                })?;
+                synced_records += 1;
+            }
+
+            // Upsert offline emulator achievements record
+            if item.unlocked_achievements > 0 {
+                let existing = self.get_game_activity("pc_emu", "offline_emu", &item.appid)?;
+                let (rec_id, peak_seen, first_played) = match existing {
+                    Some(prev) => (prev.id, prev.peak_seen_seconds, prev.first_played_at),
+                    None => (
+                        format!("act_{}", &Uuid::new_v4().to_string()[..8]),
+                        0,
+                        item.last_played_at,
+                    ),
+                };
+                let total_str = item
+                    .total_achievements
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                let emu_srcs: Vec<&str> = item
+                    .sources
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.ends_with(".sl2") && !s.ends_with(".co2"))
+                    .collect();
+                let label = if emu_srcs.is_empty() {
+                    format!("离线成就 {}/{}", item.unlocked_achievements, total_str)
+                } else {
+                    format!(
+                        "离线成就 {}/{} ({})",
+                        item.unlocked_achievements,
+                        total_str,
+                        emu_srcs.join("+")
+                    )
+                };
+
+                self.upsert_game_activity(&GameActivityRecord {
+                    id: rec_id,
+                    work_id: work_id.clone(),
+                    provider: "pc_emu".to_string(),
+                    source_key: "offline_emu".to_string(),
+                    external_id: item.appid.clone(),
+                    source_label: Some(label),
+                    title_hint: Some(item.title.clone()),
+                    playtime_seconds: 0,
+                    peak_seen_seconds: peak_seen,
+                    launch_count: None,
+                    first_played_at: first_played,
+                    last_played_at: item.last_played_at.or(Some(now)),
+                    source_exported_at: None,
+                    last_import_sha256: None,
+                    updated_at: now,
+                })?;
+                synced_records += 1;
+
+                // Update achievement progress if Work has no manual progress yet or already tracks achievements
+                let should_update_progress = match entity.as_work_metadata().and_then(|m| m.progress) {
+                    None => true,
+                    Some(p) => p.position == 0.0 || p.unit.as_deref() == Some("成就"),
+                };
+                if should_update_progress {
+                    let _ = self.update_work_progress(
+                        actor,
+                        &work_id,
+                        item.unlocked_achievements as f64,
+                        Some(ProgressPositionType::Custom("achievement".to_string())),
+                        item.total_achievements.map(|t| t as f64),
+                        Some("成就".to_string()),
+                    );
+                }
+            }
+        }
+
+        Ok(PcOfflineSyncOutcome {
+            synced_records,
+            created_works,
+            updated_works,
+            skipped,
+        })
+    }
+
+    pub fn refresh_pc_work_save(&self, actor: &str, work_id: &str) -> LoomaResult<Option<ParsedPcSave>> {
+        let entity = self.get_entity(work_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Work not found: {work_id}")))?;
+        let appid_opt = self.resolve_work_steam_appid(&entity);
+        let save_path_opt = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(g)) => g.save_path,
+            _ => None,
+        };
+
+        let parsed = if let Some(ref sp) = save_path_opt {
+            let p = std::path::Path::new(sp);
+            if p.is_file() {
+                parse_elden_ring_sl2(p)
+            } else {
+                None
+            }
+        } else if appid_opt.as_deref() == Some("1245620") {
+            scan_known_pc_saves().into_iter().find(|s| s.steam_appid == "1245620")
+        } else {
+            None
+        };
+
+        let Some(save) = parsed else {
+            return Ok(None);
+        };
+
+        // Ensure save_path & steam_appid are stored on GameSpecificMeta
+        let mut game_meta = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+            Some(TypeSpecificMetadata::Game(existing)) => existing,
+            _ => GameSpecificMeta::default(),
+        };
+        let mut plats = game_meta.platform.unwrap_or_default();
+        if !plats.iter().any(|p| p.eq_ignore_ascii_case("pc")) {
+            plats.push("PC".to_string());
+        }
+        game_meta.platform = Some(plats);
+        game_meta.steam_appid = Some(save.steam_appid.clone());
+        game_meta.save_path = Some(save.save_path.clone());
+        self.update_work_type_metadata(actor, work_id, Some(TypeSpecificMetadata::Game(game_meta)))?;
+
+        let now = Utc::now();
+        let existing = self.get_game_activity("pc_save", "local_save", &save.steam_appid)?;
+        let (rec_id, peak_seen, first_played) = match existing {
+            Some(prev) => (
+                prev.id,
+                prev.peak_seen_seconds.max(save.playtime_seconds),
+                prev.first_played_at,
+            ),
+            None => (
+                format!("act_{}", &Uuid::new_v4().to_string()[..8]),
+                save.playtime_seconds,
+                save.last_modified_at,
+            ),
+        };
+
+        self.upsert_game_activity(&GameActivityRecord {
+            id: rec_id,
+            work_id: work_id.to_string(),
+            provider: "pc_save".to_string(),
+            source_key: "local_save".to_string(),
+            external_id: save.steam_appid.clone(),
+            source_label: Some(format!("PC 存档 ({})", save.summary_label)),
+            title_hint: Some(entity.title),
+            playtime_seconds: save.playtime_seconds,
+            peak_seen_seconds: peak_seen,
+            launch_count: None,
+            first_played_at: first_played,
+            last_played_at: save.last_modified_at.or(Some(now)),
+            source_exported_at: None,
+            last_import_sha256: None,
+            updated_at: now,
+        })?;
+
+        Ok(Some(save))
+    }
+
+    pub fn record_pc_launch_session(
+        &self,
+        _actor: &str,
+        work_id: &str,
+        elapsed_seconds: u64,
+    ) -> LoomaResult<GameActivityRecord> {
+        let entity = self.get_entity(work_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Work not found: {work_id}")))?;
+        let now = Utc::now();
+        let existing = self.get_game_activity("pc_local", "looma_launcher", work_id)?;
+        let record = match existing {
+            Some(prev) => {
+                let next_secs = prev.playtime_seconds.saturating_add(elapsed_seconds);
+                GameActivityRecord {
+                    id: prev.id,
+                    work_id: work_id.to_string(),
+                    provider: "pc_local".to_string(),
+                    source_key: "looma_launcher".to_string(),
+                    external_id: work_id.to_string(),
+                    source_label: Some("PC 本地计时".to_string()),
+                    title_hint: Some(entity.title),
+                    playtime_seconds: next_secs,
+                    peak_seen_seconds: prev.peak_seen_seconds.max(next_secs),
+                    launch_count: Some(prev.launch_count.unwrap_or(0).saturating_add(1)),
+                    first_played_at: prev.first_played_at.or(Some(now)),
+                    last_played_at: Some(now),
+                    source_exported_at: None,
+                    last_import_sha256: None,
+                    updated_at: now,
+                }
+            }
+            None => GameActivityRecord {
+                id: format!("act_{}", &Uuid::new_v4().to_string()[..8]),
+                work_id: work_id.to_string(),
+                provider: "pc_local".to_string(),
+                source_key: "looma_launcher".to_string(),
+                external_id: work_id.to_string(),
+                source_label: Some("PC 本地计时".to_string()),
+                title_hint: Some(entity.title),
+                playtime_seconds: elapsed_seconds,
+                peak_seen_seconds: elapsed_seconds,
+                launch_count: Some(1),
+                first_played_at: Some(now),
+                last_played_at: Some(now),
+                source_exported_at: None,
+                last_import_sha256: None,
+                updated_at: now,
+            },
+        };
+        self.upsert_game_activity(&record)?;
+        Ok(record)
+    }
+
+    pub fn get_work_achievements(
+        &self,
+        work_id: &str,
+        allow_network: bool,
+    ) -> LoomaResult<Option<WorkAchievementStatus>> {
+        let entity = self.get_entity(work_id)?
+            .ok_or_else(|| LoomaError::NotFound(format!("Work not found: {work_id}")))?;
+        let Some(appid) = self.resolve_work_steam_appid(&entity) else {
+            return Ok(None);
+        };
+
+        let cache_dir = self.steam_achievement_cache_dir()?;
+        let schema = get_or_fetch_steam_schema(&cache_dir, &appid, allow_network);
+
+        let emu_entry = scan_offline_steam_emulators()
+            .into_iter()
+            .find(|e| e.appid == appid);
+
+        let unlocked = emu_entry
+            .as_ref()
+            .map(|e| e.achievements.clone())
+            .unwrap_or_default();
+        let sources = emu_entry
+            .as_ref()
+            .map(|e| e.emulators.clone())
+            .unwrap_or_default();
+
+        if schema.is_none() && unlocked.is_empty() {
+            return Ok(None);
+        }
+
+        let items = resolve_achievements(&unlocked, schema.as_ref());
+        let unlocked_count = items.iter().filter(|a| a.achieved).count();
+        let total_count = schema
+            .as_ref()
+            .map(|s| s.total_count)
+            .filter(|&c| c > 0)
+            .unwrap_or(items.len());
+        let game_name = schema
+            .and_then(|s| s.game_name)
+            .or_else(|| Some(entity.title));
+
+        Ok(Some(WorkAchievementStatus {
+            appid,
+            game_name,
+            unlocked_count,
+            total_count,
+            sources,
+            items,
+        }))
+    }
+
+    pub fn record_unlocked_achievement_for_appid(
+        &self,
+        actor: &str,
+        appid: &str,
+        unlocked_count: usize,
+        total_count: Option<usize>,
+        emu_sources: &[String],
+    ) -> LoomaResult<Option<Entity>> {
+        let Some(entity) = self.find_work_by_steam_appid(appid)? else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let existing = self.get_game_activity("pc_emu", "offline_emu", appid)?;
+        let (rec_id, peak_seen, first_played) = match existing {
+            Some(prev) => (prev.id, prev.peak_seen_seconds, prev.first_played_at),
+            None => (
+                format!("act_{}", &Uuid::new_v4().to_string()[..8]),
+                0,
+                Some(now),
+            ),
+        };
+        let total_str = total_count
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "?".to_string());
+        let label = if emu_sources.is_empty() {
+            format!("离线成就 {}/{}", unlocked_count, total_str)
+        } else {
+            format!("离线成就 {}/{} ({})", unlocked_count, total_str, emu_sources.join("+"))
+        };
+
+        self.upsert_game_activity(&GameActivityRecord {
+            id: rec_id,
+            work_id: entity.id.clone(),
+            provider: "pc_emu".to_string(),
+            source_key: "offline_emu".to_string(),
+            external_id: appid.to_string(),
+            source_label: Some(label),
+            title_hint: Some(entity.title.clone()),
+            playtime_seconds: 0,
+            peak_seen_seconds: peak_seen,
+            launch_count: None,
+            first_played_at: first_played,
+            last_played_at: Some(now),
+            source_exported_at: None,
+            last_import_sha256: None,
+            updated_at: now,
+        })?;
+
+        let should_update_progress = match entity.as_work_metadata().and_then(|m| m.progress) {
+            None => true,
+            Some(p) => p.position == 0.0 || p.unit.as_deref() == Some("成就"),
+        };
+        if should_update_progress {
+            let _ = self.update_work_progress(
+                actor,
+                &entity.id,
+                unlocked_count as f64,
+                Some(ProgressPositionType::Custom("achievement".to_string())),
+                total_count.map(|t| t as f64),
+                Some("成就".to_string()),
+            );
+        }
+
+        Ok(Some(entity))
     }
 
     pub fn preview_switch_import(
@@ -3477,8 +4972,14 @@ impl LoomaCore {
                     Some(existing.peak_seen_seconds),
                 )
             } else {
+                let all_acts = self.list_all_game_activities().unwrap_or_default();
                 let norm_title = title_name.trim().to_lowercase();
                 let candidate = existing_works.iter().find(|w| {
+                    // Never auto-match a PC-only work when importing Switch games
+                    let plats = self.resolve_work_platform_bucket(w, &all_acts);
+                    if plats.contains("pc") && !plats.contains("switch") {
+                        return false;
+                    }
                     if w.title.trim().to_lowercase() == norm_title {
                         return true;
                     }
@@ -4011,5 +5512,56 @@ impl AssetService for LoomaCore {
 impl SearchService for LoomaCore {
     fn search_vault(&self, query: &str, category: Option<&str>, limit: usize) -> LoomaResult<VaultSearchResults> {
         self.repo.search_vault(query, category, limit)
+    }
+}
+
+#[cfg(test)]
+mod cover_matching_tests {
+    use super::*;
+
+    #[test]
+    fn test_titles_reasonably_match_precision_and_recall() {
+        assert!(LoomaCore::titles_reasonably_match(
+            "年上彼女2",
+            &["Toshiue Kanojo 2", "年上彼女２"]
+        ));
+        assert!(LoomaCore::titles_reasonably_match(
+            "圣罗的甜蜜侍奉",
+            &["为主人献上圣罗的甜蜜侍奉"]
+        ));
+        assert!(LoomaCore::titles_reasonably_match(
+            "COVEN AND LABYRINTH OF REFRAIN",
+            &["Labyrinth of Refrain: Coven of Dusk"]
+        ));
+        assert!(LoomaCore::titles_reasonably_match(
+            "サクラノ詩",
+            &["Sakura no Uta", "サクラノ詩－櫻の森の上を舞う－"]
+        ));
+
+        // Reject unrelated fuzzy Bangumi matches
+        assert!(!LoomaCore::titles_reasonably_match(
+            "姐姐妹妹想要扭曲我的性癖",
+            &["山賊クエスト外伝「山賊騎士団と血の婚礼(The Bloody Wedding)」【単体版】"]
+        ));
+        assert!(!LoomaCore::titles_reasonably_match(
+            "双子的恋情无法看透",
+            &["100日公主◆美男宫殿现代乐章"]
+        ));
+        assert!(!LoomaCore::titles_reasonably_match(
+            "恋爱初邂逅fd",
+            &["花鸟风月 ～坠入爱河的花园之姬～"]
+        ));
+    }
+
+    #[test]
+    fn test_strip_tilde_and_edition_suffix() {
+        assert_eq!(
+            LoomaCore::strip_tilde_and_edition_suffix("サクラノ詩 ~櫻の森の上を舞う~ 10th Anniversary Edition"),
+            "サクラノ詩"
+        );
+        assert_eq!(
+            LoomaCore::strip_tilde_and_edition_suffix("仙剑奇侠传Classic98"),
+            "仙剑奇侠传"
+        );
     }
 }

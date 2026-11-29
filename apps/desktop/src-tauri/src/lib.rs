@@ -1,16 +1,34 @@
+mod achievement_watcher;
+mod pc_runtime;
+
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use base64::Engine;
 use directories::ProjectDirs;
-use tauri::{Emitter, State};
+use parking_lot::Mutex;
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use looma_core::models::*;
+use looma_core::pc_offline::{
+    get_or_fetch_steam_schema, ParsedPcSave, PcOfflineSyncItemDecision, PcOfflineSyncOutcome,
+    PcOfflineSyncPreview, WorkAchievementStatus,
+};
 use looma_core::LoomaCore;
 use looma_database::LoomaDb;
 use looma_scanner::{ScanOptions, ScanProgress, ScanSummary, Scanner};
 
+use achievement_watcher::{
+    show_achievement_toast_window, start_achievement_watcher, AchievementToastPayload,
+};
+use pc_runtime::{launch_pc_game_session, ActivePlaySession};
+
 pub struct AppState {
     pub core: LoomaCore,
+    pub active_session: Arc<Mutex<Option<ActivePlaySession>>>,
+    pub watcher_enabled: Arc<AtomicBool>,
+    pub pending_toast: Arc<Mutex<Option<AchievementToastPayload>>>,
+    pub toast_gen: Arc<AtomicU64>,
 }
 
 // -------------------------------------------------------------
@@ -382,6 +400,7 @@ fn create_work(
     original_title: Option<String>,
     description: Option<String>,
     aliases: Option<Vec<String>>,
+    platforms: Option<Vec<String>>,
     state: State<'_, AppState>,
 ) -> Result<Entity, String> {
     let work_type = WorkType::parse(&kind);
@@ -394,7 +413,25 @@ fn create_work(
                 .map_err(|e| e.to_string())?;
         }
     }
+    if work_type == WorkType::Game {
+        if let Some(platform_list) = platforms {
+            if !platform_list.is_empty() {
+                work = state.core.update_work_platforms("desktop", &work.id, platform_list)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     Ok(work)
+}
+
+#[tauri::command]
+fn update_work_platforms(
+    id: String,
+    platforms: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<Entity, String> {
+    state.core.update_work_platforms("desktop", &id, platforms)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -620,6 +657,189 @@ fn list_game_activities(
 }
 
 #[tauri::command]
+fn list_all_game_activities(
+    state: State<'_, AppState>,
+) -> Result<Vec<GameActivityRecord>, String> {
+    state.core.list_all_game_activities().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn pick_exe_file() -> Result<Option<String>, String> {
+    let file = rfd::FileDialog::new()
+        .add_filter("Windows Executables", &["exe"])
+        .pick_file();
+    Ok(file.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn pick_save_file() -> Result<Option<String>, String> {
+    let file = rfd::FileDialog::new()
+        .add_filter("Game Saves", &["sl2", "co2", "sav", "dat", "json", "*"])
+        .pick_file();
+    Ok(file.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn update_work_pc_config(
+    id: String,
+    steam_appid: Option<String>,
+    executable_path: Option<String>,
+    save_path: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Entity, String> {
+    state
+        .core
+        .update_work_pc_config("desktop", &id, steam_appid, executable_path, save_path)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_pc_offline_sync(
+    fetch_online_meta: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<PcOfflineSyncPreview, String> {
+    let core = state.core.clone();
+    let fetch = fetch_online_meta.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || core.preview_pc_offline_sync(fetch))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn commit_pc_offline_sync(
+    items: Vec<PcOfflineSyncItemDecision>,
+    state: State<'_, AppState>,
+) -> Result<PcOfflineSyncOutcome, String> {
+    state
+        .core
+        .commit_pc_offline_sync("desktop", &items)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn refresh_pc_work_save(
+    work_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<ParsedPcSave>, String> {
+    state
+        .core
+        .refresh_pc_work_save("desktop", &work_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn get_work_achievements(
+    work_id: String,
+    allow_network: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<Option<WorkAchievementStatus>, String> {
+    let core = state.core.clone();
+    let network = allow_network.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || core.get_work_achievements(&work_id, network))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn launch_pc_game(
+    work_id: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<ActivePlaySession, String> {
+    launch_pc_game_session(
+        app_handle,
+        state.core.clone(),
+        state.active_session.clone(),
+        work_id,
+    )
+}
+
+#[tauri::command]
+fn get_active_pc_session(
+    state: State<'_, AppState>,
+) -> Result<Option<ActivePlaySession>, String> {
+    Ok(state.active_session.lock().clone())
+}
+
+#[tauri::command]
+fn get_achievement_watcher_status(
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    Ok(state.watcher_enabled.load(Ordering::Relaxed))
+}
+
+#[tauri::command]
+fn set_achievement_watcher_enabled(
+    enabled: bool,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    state.watcher_enabled.store(enabled, Ordering::Relaxed);
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn get_pending_achievement_toast(
+    state: State<'_, AppState>,
+) -> Result<Option<AchievementToastPayload>, String> {
+    Ok(state.pending_toast.lock().clone())
+}
+
+#[tauri::command]
+async fn test_achievement_toast(
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let core = state.core.clone();
+    let payload = tauri::async_runtime::spawn_blocking(move || -> Result<AchievementToastPayload, String> {
+        let cache_dir = core
+            .steam_achievement_cache_dir()
+            .map_err(|e| e.to_string())?;
+        let schema = get_or_fetch_steam_schema(&cache_dir, "1245620", true);
+        let sample_meta = schema.as_ref().and_then(|s| {
+            s.achievements
+                .iter()
+                .find(|a| a.api_name == "ACH34")
+                .or_else(|| s.achievements.first())
+        });
+
+        Ok(AchievementToastPayload {
+            appid: "1245620".to_string(),
+            game_name: schema
+                .as_ref()
+                .and_then(|s| s.game_name.clone())
+                .unwrap_or_else(|| "艾尔登法环".to_string()),
+            api_name: sample_meta
+                .map(|m| m.api_name.clone())
+                .unwrap_or_else(|| "ACH34".to_string()),
+            title: sample_meta
+                .map(|m| m.name.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "狮子混种".to_string()),
+            description: sample_meta
+                .map(|m| m.description.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "打败狮子混种".to_string()),
+            icon_url: sample_meta.and_then(|m| m.icon_url.clone()),
+            unlocked_count: 2,
+            total_count: schema.as_ref().map(|s| s.total_count).filter(|&c| c > 0).or(Some(42)),
+            source: "CODEX · 预览测试".to_string(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    show_achievement_toast_window(
+        &app_handle,
+        &state.pending_toast,
+        &state.toast_gen,
+        payload,
+    );
+    Ok(())
+}
+
+#[tauri::command]
 fn pick_image_file() -> Result<Option<String>, String> {
     let file = rfd::FileDialog::new()
         .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
@@ -628,180 +848,221 @@ fn pick_image_file() -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-fn set_work_cover_from_file(
+async fn set_work_cover_from_file(
     work_id: String,
     file_path: String,
     state: State<'_, AppState>,
 ) -> Result<Asset, String> {
-    let p = std::path::Path::new(&file_path);
-    state.core.set_work_cover_from_file("desktop", &work_id, p, true)
-        .map_err(|e| e.to_string())
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = std::path::Path::new(&file_path);
+        core.set_work_cover_from_file("desktop", &work_id, p, true)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn remove_work_cover(
+async fn remove_work_cover(
     work_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    state.core.remove_work_cover("desktop", &work_id)
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.remove_work_cover("desktop", &work_id))
+        .await
+        .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn download_and_set_work_cover(
+async fn download_and_set_work_cover(
     work_id: String,
     image_url: String,
     user_selected: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<Asset, String> {
-    state.core.download_and_set_work_cover("desktop", &work_id, &image_url, user_selected.unwrap_or(true))
-        .map_err(|e| e.to_string())
+    let core = state.core.clone();
+    let selected = user_selected.unwrap_or(true);
+    tauri::async_runtime::spawn_blocking(move || {
+        core.download_and_set_work_cover("desktop", &work_id, &image_url, selected)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn fetch_cover_candidates(
+async fn fetch_cover_candidates(
     work_id: String,
     search_term: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Vec<CoverCandidate>, String> {
-    state.core.fetch_cover_candidates(&work_id, search_term.as_deref())
-        .map_err(|e| e.to_string())
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.fetch_cover_candidates(&work_id, search_term.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn batch_auto_match_game_covers(
+async fn batch_auto_match_game_covers(
+    app_handle: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AutoMatchResult, String> {
-    state.core.batch_auto_match_game_covers("desktop")
-        .map_err(|e| e.to_string())
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.batch_auto_match_game_covers_with_progress("desktop", move |prog| {
+            let _ = app_handle.emit("cover-match-progress", &prog);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn check_ai_service_status(
+async fn check_ai_service_status(
     endpoint: Option<String>,
     api_key: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AiServiceStatus, String> {
-    Ok(state.core.check_ai_service_status(endpoint.as_deref(), api_key.as_deref()))
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.check_ai_service_status(endpoint.as_deref(), api_key.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn analyze_game_with_ai(
+async fn analyze_game_with_ai(
     raw_title: String,
     endpoint: Option<String>,
     api_key: Option<String>,
     model: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<AiGameAnalysis, String> {
-    state.core.analyze_game_with_ai(
-        &raw_title,
-        endpoint.as_deref(),
-        api_key.as_deref(),
-        model.as_deref(),
-    )
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.analyze_game_with_ai(
+            &raw_title,
+            endpoint.as_deref(),
+            api_key.as_deref(),
+            model.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
     .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn detect_game_candidates(
+async fn detect_game_candidates(
     root_path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<GameCandidate>, String> {
-    let p = std::path::Path::new(&root_path);
-    if !p.exists() {
-        return Err(format!("Path does not exist: {}", root_path));
-    }
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let p = std::path::Path::new(&root_path);
+        if !p.exists() {
+            return Err(format!("Path does not exist: {}", root_path));
+        }
 
-    let existing_games = state.core.list_works(Some("game"), None)
-        .unwrap_or_default();
+        let existing_games = core.list_works(Some("game"), None).unwrap_or_default();
 
-    let mut candidates = Vec::new();
-    let read_dir = match std::fs::read_dir(p) {
-        Ok(rd) => rd,
-        Err(e) => return Err(format!("Failed to read directory: {e}")),
-    };
+        let mut candidates = Vec::new();
+        let read_dir = match std::fs::read_dir(p) {
+            Ok(rd) => rd,
+            Err(e) => return Err(format!("Failed to read directory: {e}")),
+        };
 
-    for entry in read_dir.flatten() {
-        let entry_path = entry.path();
-        if entry_path.is_dir() {
-            let dir_name = entry.file_name().to_string_lossy().to_string();
-            if dir_name.starts_with('.') || dir_name == "$RECYCLE.BIN" || dir_name == "System Volume Information" {
-                continue;
-            }
+        for entry in read_dir.flatten() {
+            let entry_path = entry.path();
+            if entry_path.is_dir() {
+                let dir_name = entry.file_name().to_string_lossy().to_string();
+                if dir_name.starts_with('.') || dir_name == "$RECYCLE.BIN" || dir_name == "System Volume Information" {
+                    continue;
+                }
 
-            let mut has_exe = false;
-            let mut file_count = 0usize;
-            if let Ok(sub_rd) = std::fs::read_dir(&entry_path) {
-                for sub_entry in sub_rd.flatten() {
-                    file_count += 1;
-                    if let Some(ext) = sub_entry.path().extension() {
-                        if ext.to_string_lossy().eq_ignore_ascii_case("exe") {
-                            has_exe = true;
+                let mut has_exe = false;
+                let mut file_count = 0usize;
+                if let Ok(sub_rd) = std::fs::read_dir(&entry_path) {
+                    for sub_entry in sub_rd.flatten() {
+                        file_count += 1;
+                        if let Some(ext) = sub_entry.path().extension() {
+                            if ext.to_string_lossy().eq_ignore_ascii_case("exe") {
+                                has_exe = true;
+                            }
                         }
                     }
                 }
-            }
 
-            let path_str = entry_path.to_string_lossy().to_string();
-            let drive = if path_str.len() >= 2 && &path_str[1..2] == ":" {
-                path_str[0..2].to_uppercase()
-            } else {
-                "Local".to_string()
-            };
+                let path_str = entry_path.to_string_lossy().to_string();
+                let drive = if path_str.len() >= 2 && &path_str[1..2] == ":" {
+                    path_str[0..2].to_uppercase()
+                } else {
+                    "Local".to_string()
+                };
 
-            let deduced_title = dir_name.replace('_', " ").replace('-', " ");
-            let mut matched_work_id = None;
-            let mut matched_work_title = None;
-            let norm_deduced = deduced_title.to_lowercase().replace(' ', "");
+                let deduced_title = dir_name.replace('_', " ").replace('-', " ");
+                let mut matched_work_id = None;
+                let mut matched_work_title = None;
+                let norm_deduced = deduced_title.to_lowercase().replace(' ', "");
 
-            for w in &existing_games {
-                let norm_w = w.title.to_lowercase().replace(' ', "");
-                let mut is_match = norm_w == norm_deduced || norm_w.contains(&norm_deduced) || norm_deduced.contains(&norm_w);
-                if !is_match {
-                    if let Some(meta) = w.as_work_metadata() {
-                        if let Some(ref orig) = meta.original_title {
-                            let norm_orig = orig.to_lowercase().replace(' ', "");
-                            if norm_orig == norm_deduced || norm_orig.contains(&norm_deduced) || norm_deduced.contains(&norm_orig) {
-                                is_match = true;
-                            }
-                        }
-                        if !is_match {
-                            for al in &meta.aliases {
-                                let norm_al = al.to_lowercase().replace(' ', "");
-                                if norm_al == norm_deduced || norm_al.contains(&norm_deduced) || norm_deduced.contains(&norm_al) {
+                for w in &existing_games {
+                    let norm_w = w.title.to_lowercase().replace(' ', "");
+                    let mut is_match = norm_w == norm_deduced || norm_w.contains(&norm_deduced) || norm_deduced.contains(&norm_w);
+                    if !is_match {
+                        if let Some(meta) = w.as_work_metadata() {
+                            if let Some(ref orig) = meta.original_title {
+                                let norm_orig = orig.to_lowercase().replace(' ', "");
+                                if norm_orig == norm_deduced || norm_orig.contains(&norm_deduced) || norm_deduced.contains(&norm_orig) {
                                     is_match = true;
-                                    break;
+                                }
+                            }
+                            if !is_match {
+                                for al in &meta.aliases {
+                                    let norm_al = al.to_lowercase().replace(' ', "");
+                                    if norm_al == norm_deduced || norm_al.contains(&norm_deduced) || norm_deduced.contains(&norm_al) {
+                                        is_match = true;
+                                        break;
+                                    }
                                 }
                             }
                         }
                     }
+                    if is_match {
+                        matched_work_id = Some(w.id.clone());
+                        matched_work_title = Some(w.title.clone());
+                        break;
+                    }
                 }
-                if is_match {
-                    matched_work_id = Some(w.id.clone());
-                    matched_work_title = Some(w.title.clone());
-                    break;
-                }
+
+                let norm_path = looma_core::normalize_directory_path(&path_str);
+                let already_linked = core.get_asset_by_path(&norm_path).unwrap_or(None).is_some()
+                    || core.get_asset_by_path(&path_str).unwrap_or(None).is_some();
+
+                candidates.push(GameCandidate {
+                    id: format!("cand_{}", uuid::Uuid::new_v4().to_string()[..8].to_string()),
+                    path: path_str,
+                    deduced_title,
+                    drive,
+                    has_executable: has_exe,
+                    file_count,
+                    matched_work_id,
+                    matched_work_title,
+                    already_linked,
+                });
             }
-
-            let norm_path = looma_core::normalize_directory_path(&path_str);
-            let already_linked = state.core.get_asset_by_path(&norm_path).unwrap_or(None).is_some()
-                || state.core.get_asset_by_path(&path_str).unwrap_or(None).is_some();
-
-            candidates.push(GameCandidate {
-                id: format!("cand_{}", uuid::Uuid::new_v4().to_string()[..8].to_string()),
-                path: path_str,
-                deduced_title,
-                drive,
-                has_executable: has_exe,
-                file_count,
-                matched_work_id,
-                matched_work_title,
-                already_linked,
-            });
         }
-    }
 
-    Ok(candidates)
+        Ok(candidates)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -861,10 +1122,44 @@ pub fn run() {
         }
     };
     let core = LoomaCore::new(Arc::new(db)).with_scan_engine(Arc::new(Scanner));
+    let active_session = Arc::new(Mutex::new(None));
+    let watcher_enabled = Arc::new(AtomicBool::new(true));
+    let pending_toast = Arc::new(Mutex::new(None));
+    let toast_gen = Arc::new(AtomicU64::new(0));
+
+    let core_for_watcher = core.clone();
+    let watcher_flag_clone = watcher_enabled.clone();
+    let pending_toast_clone = pending_toast.clone();
+    let toast_gen_clone = toast_gen.clone();
 
     if let Err(e) = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .manage(AppState { core })
+        .manage(AppState {
+            core,
+            active_session,
+            watcher_enabled,
+            pending_toast,
+            toast_gen,
+        })
+        .setup(move |app| {
+            start_achievement_watcher(
+                app.handle().clone(),
+                core_for_watcher.clone(),
+                watcher_flag_clone.clone(),
+                pending_toast_clone.clone(),
+                toast_gen_clone.clone(),
+            );
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    if let Some(toast) = window.app_handle().get_webview_window("achievement-toast") {
+                        let _ = toast.close();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_vault_info,
             get_vault_stats,
@@ -936,6 +1231,21 @@ pub fn run() {
             preview_switch_import,
             commit_switch_import,
             list_game_activities,
+            list_all_game_activities,
+            update_work_platforms,
+            pick_exe_file,
+            pick_save_file,
+            update_work_pc_config,
+            preview_pc_offline_sync,
+            commit_pc_offline_sync,
+            refresh_pc_work_save,
+            get_work_achievements,
+            launch_pc_game,
+            get_active_pc_session,
+            get_achievement_watcher_status,
+            set_achievement_watcher_enabled,
+            get_pending_achievement_toast,
+            test_achievement_toast,
             pick_image_file,
             set_work_cover_from_file,
             remove_work_cover,

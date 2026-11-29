@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import {
   X,
   ExternalLink,
@@ -17,14 +18,32 @@ import {
   AlertTriangle,
   Image as ImageIcon,
   Sparkles,
+  Play,
+  Trophy,
+  Monitor,
+  RefreshCw,
 } from 'lucide-react';
 import {
   Asset,
+  Entity,
   WorkSummary,
   RecordStatus,
   ExternalReference,
   GameActivityRecord,
+  WorkAchievementStatus,
+  ParsedPcSave,
+  ActivePlaySession,
+  PcSessionEvent,
 } from '../types';
+import {
+  PRESET_GAME_PLATFORMS,
+  getExplicitGamePlatforms,
+  getPlatformBadgeClass,
+  hasLocalDrivePath,
+  normalizePlatform,
+  orderPlatforms,
+  providerToPlatform,
+} from '../utils/gamePlatforms';
 import { ExperienceModal } from './ExperienceModal';
 import { CoverImage } from './CoverImage';
 import { OnlineCoverModal } from './OnlineCoverModal';
@@ -70,6 +89,20 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
   const [showAddAlias, setShowAddAlias] = useState(false);
   const [newAliasInput, setNewAliasInput] = useState('');
 
+  // Game platforms editing
+  const [customPlatformInput, setCustomPlatformInput] = useState('');
+  const [savingPlatforms, setSavingPlatforms] = useState(false);
+
+  // PC Launch, Save & Offline Achievements
+  const [workAchievements, setWorkAchievements] = useState<WorkAchievementStatus | null>(null);
+  const [loadingAchievements, setLoadingAchievements] = useState(false);
+  const [pcAppidInput, setPcAppidInput] = useState('');
+  const [savingPcConfig, setSavingPcConfig] = useState(false);
+  const [refreshingSave, setRefreshingSave] = useState(false);
+  const [launchingGame, setLaunchingGame] = useState(false);
+  const [activePcSession, setActivePcSession] = useState<ActivePlaySession | null>(null);
+  const [pcActionNotice, setPcActionNotice] = useState<string | null>(null);
+
   // Cover uploading state
   const [uploadingCover, setUploadingCover] = useState(false);
   const [showOnlineCoverModal, setShowOnlineCoverModal] = useState(false);
@@ -88,25 +121,64 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
     if (!workId) {
       setSummary(null);
       setActivities([]);
+      setWorkAchievements(null);
+      setPcAppidInput('');
       return;
     }
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [data, acts] = await Promise.all([
+      const [data, acts, activeSess] = await Promise.all([
         safeInvoke<WorkSummary>('get_work_summary', { id: workId }),
         safeInvoke<GameActivityRecord[]>('list_game_activities', { workId }),
+        safeInvoke<ActivePlaySession | null>('get_active_pc_session'),
       ]);
-      if (data) setSummary(data);
+      if (data) {
+        setSummary(data);
+        const wm: any = data.work_metadata || (data.entity?.properties?.work as any);
+        const isGame = (wm?.work_type || data.entity?.entity_type) === 'game';
+        const storedAppid = (wm?.type_metadata?.steam_appid as string | undefined) || '';
+        setPcAppidInput(storedAppid);
+        if (isGame) {
+          setLoadingAchievements(true);
+          safeInvoke<WorkAchievementStatus | null>('get_work_achievements', {
+            workId,
+            allowNetwork: true,
+          })
+            .then((achStatus) => setWorkAchievements(achStatus || null))
+            .finally(() => setLoadingAchievements(false));
+        } else {
+          setWorkAchievements(null);
+        }
+      }
       if (acts) setActivities(acts);
+      setActivePcSession(activeSess || null);
     } finally {
       setLoading(false);
     }
   }, [workId]);
 
   useEffect(() => {
+    setPcActionNotice(null);
     loadSummary();
   }, [loadSummary]);
+
+  useEffect(() => {
+    if (!workId) return;
+    const unlistenSession = listen<PcSessionEvent>('pc-session-updated', (event) => {
+      setActivePcSession(event.payload?.active || null);
+      if (event.payload?.last_completed?.work_id === workId) {
+        loadSummary();
+      }
+    });
+    const unlistenAch = listen('pc-achievement-unlocked', () => {
+      loadSummary();
+    });
+    return () => {
+      unlistenSession.then((u) => u()).catch(() => {});
+      unlistenAch.then((u) => u()).catch(() => {});
+    };
+  }, [workId, loadSummary]);
 
   if (!workId) return null;
 
@@ -114,6 +186,23 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
   const meta = summary?.work_metadata || (work?.properties?.work as any);
   const progress = meta?.progress;
   const aliases: string[] = meta?.aliases || [];
+
+  const isGameWork = (meta?.work_type || work?.entity_type) === 'game';
+  const explicitPlatforms = work ? getExplicitGamePlatforms(work) : [];
+  const inferredPlatformSet = new Set<string>();
+  for (const act of activities) {
+    const p = providerToPlatform(act.provider);
+    if (p) inferredPlatformSet.add(p);
+  }
+  if (work && hasLocalDrivePath(work)) {
+    inferredPlatformSet.add('PC');
+  }
+  const inferredPlatforms = orderPlatforms(inferredPlatformSet);
+  const platformChoices = orderPlatforms([
+    ...PRESET_GAME_PLATFORMS,
+    ...explicitPlatforms,
+    ...inferredPlatforms,
+  ]);
 
   // Status update
   const handleUpdateStatus = async (newStatus: RecordStatus) => {
@@ -160,6 +249,142 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
     await safeInvoke('update_work_aliases', { id: workId, aliases: updated });
     await loadSummary();
     if (onRefreshAll) await onRefreshAll();
+  };
+
+  // Save explicit platforms
+  const handleSavePlatforms = async (nextPlatforms: string[]) => {
+    if (!workId || savingPlatforms) return;
+    setSavingPlatforms(true);
+    try {
+      const updated = await safeInvoke<Entity>('update_work_platforms', {
+        id: workId,
+        platforms: orderPlatforms(nextPlatforms),
+      });
+      if (updated) {
+        await loadSummary();
+        if (onRefreshAll) await onRefreshAll();
+      }
+    } finally {
+      setSavingPlatforms(false);
+    }
+  };
+
+  const handleToggleExplicitPlatform = async (platform: string) => {
+    const norm = normalizePlatform(platform);
+    if (!norm) return;
+    const exists = explicitPlatforms.some(
+      (p) => p.toLowerCase() === norm.toLowerCase()
+    );
+    const next = exists
+      ? explicitPlatforms.filter((p) => p.toLowerCase() !== norm.toLowerCase())
+      : [...explicitPlatforms, norm];
+    await handleSavePlatforms(next);
+  };
+
+  const handleAddCustomPlatform = async () => {
+    const norm = normalizePlatform(customPlatformInput);
+    if (!norm) return;
+    setCustomPlatformInput('');
+    await handleSavePlatforms([...explicitPlatforms, norm]);
+  };
+
+  // PC Launch, Save & Steam AppID Config
+  const currentExePath = (meta?.type_metadata?.executable_path as string | undefined) || '';
+  const currentSavePath = (meta?.type_metadata?.save_path as string | undefined) || '';
+  const currentSteamAppid = (meta?.type_metadata?.steam_appid as string | undefined) || '';
+
+  const savePcConfig = async (
+    nextAppid: string | null,
+    nextExe: string | null,
+    nextSave: string | null
+  ): Promise<boolean> => {
+    if (!workId) return false;
+    setSavingPcConfig(true);
+    try {
+      const res = await safeInvoke<Entity>('update_work_pc_config', {
+        id: workId,
+        steamAppid: nextAppid,
+        executablePath: nextExe,
+        savePath: nextSave,
+      });
+      if (res) {
+        await loadSummary();
+        if (onRefreshAll) await onRefreshAll();
+        return true;
+      }
+      return false;
+    } finally {
+      setSavingPcConfig(false);
+    }
+  };
+
+  const handlePickExeFile = async () => {
+    const picked = await safeInvoke<string | null>('pick_exe_file');
+    if (!picked) return;
+    const ok = await savePcConfig(currentSteamAppid || null, picked, currentSavePath || null);
+    if (ok) {
+      setPcActionNotice(`已绑定启动程序: ${picked}`);
+    }
+  };
+
+  const handlePickSaveFile = async () => {
+    const picked = await safeInvoke<string | null>('pick_save_file');
+    if (!picked) return;
+    const ok = await savePcConfig(currentSteamAppid || null, currentExePath || null, picked);
+    if (ok) {
+      const parsed = await safeInvoke<ParsedPcSave | null>('refresh_pc_work_save', { workId });
+      if (parsed) {
+        setPcActionNotice(
+          `已解析存档: ${parsed.summary_label}（${(parsed.playtime_seconds / 3600).toFixed(1)} h）`
+        );
+      } else {
+        setPcActionNotice(`已绑定存档文件: ${picked}`);
+      }
+      await loadSummary();
+      if (onRefreshAll) await onRefreshAll();
+    }
+  };
+
+  const handleRefreshPcSave = async () => {
+    if (!workId) return;
+    setRefreshingSave(true);
+    try {
+      const parsed = await safeInvoke<ParsedPcSave | null>('refresh_pc_work_save', { workId });
+      if (parsed) {
+        setPcActionNotice(
+          `已刷新存档时长: ${parsed.summary_label} · ${(parsed.playtime_seconds / 3600).toFixed(1)} h`
+        );
+        await loadSummary();
+        if (onRefreshAll) await onRefreshAll();
+      } else {
+        setPcActionNotice('未识别到已内置解析器的本地存档（可用「启动游戏并计时」追踪时长）');
+      }
+    } finally {
+      setRefreshingSave(false);
+    }
+  };
+
+  const handleSaveAppid = async () => {
+    const trimmed = pcAppidInput.trim();
+    const ok = await savePcConfig(trimmed || null, currentExePath || null, currentSavePath || null);
+    if (ok) {
+      setPcActionNotice(trimmed ? `已关联 Steam AppID: ${trimmed}` : '已清除 Steam AppID');
+    }
+  };
+
+  const handleLaunchPcGame = async () => {
+    if (!workId) return;
+    setLaunchingGame(true);
+    setPcActionNotice(null);
+    try {
+      const sess = await invoke<ActivePlaySession>('launch_pc_game', { workId });
+      setActivePcSession(sess);
+      setPcActionNotice(`已启动《${sess.work_title}》，后台正在计时...`);
+    } catch (err: any) {
+      setErrorMsg(typeof err === 'string' ? err : err?.message || '启动游戏失败');
+    } finally {
+      setLaunchingGame(false);
+    }
   };
 
   // Archive experience
@@ -497,6 +722,200 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
                   </div>
                 </div>
 
+                {/* Game Platform Selector (Multi-Select + Custom) */}
+                {isGameWork && (
+                  <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-850 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="text-neutral-300 font-semibold flex items-center gap-1.5">
+                        <Layers className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>游戏平台</span>
+                        {savingPlatforms && (
+                          <span className="text-[11px] text-neutral-500 font-normal">保存中...</span>
+                        )}
+                      </span>
+                      {inferredPlatforms.length > 0 && (
+                        <span className="text-[11px] text-neutral-500">
+                          自动识别来源:{' '}
+                          <span className="text-neutral-300 font-mono">
+                            {inferredPlatforms.join(' / ')}
+                          </span>
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {platformChoices.map((platform) => {
+                        const isExplicit = explicitPlatforms.some(
+                          (p) => p.toLowerCase() === platform.toLowerCase()
+                        );
+                        const isInferred = inferredPlatforms.some(
+                          (p) => p.toLowerCase() === platform.toLowerCase()
+                        );
+                        return (
+                          <button
+                            key={platform}
+                            type="button"
+                            disabled={savingPlatforms}
+                            onClick={() => handleToggleExplicitPlatform(platform)}
+                            title={
+                              isExplicit
+                                ? '已手动标记此平台（点击移除）'
+                                : isInferred
+                                ? '已从活动记录/本地路径自动识别（点击可同时固化为手动标签）'
+                                : '点击添加此平台'
+                            }
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-1 ${
+                              isExplicit
+                                ? getPlatformBadgeClass(platform, true)
+                                : isInferred
+                                ? `${getPlatformBadgeClass(platform, false)} border-dashed opacity-90`
+                                : 'bg-neutral-900 text-neutral-400 border-neutral-800 hover:text-neutral-200 hover:border-neutral-700'
+                            }`}
+                          >
+                            <span>{platform}</span>
+                            {!isExplicit && isInferred && (
+                              <span className="text-[9px] opacity-75 font-mono">自动</span>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <input
+                        type="text"
+                        value={customPlatformInput}
+                        onChange={(e) => setCustomPlatformInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddCustomPlatform();
+                          }
+                        }}
+                        placeholder="+ 自定义平台 (如 PS5 / Steam Deck / 3DS)..."
+                        className="flex-1 px-2.5 py-1 text-xs bg-neutral-900 border border-neutral-800 rounded-lg text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={savingPlatforms || !customPlatformInput.trim()}
+                        onClick={handleAddCustomPlatform}
+                        className="px-2.5 py-1 bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[11px] font-medium rounded-lg transition-colors disabled:opacity-50"
+                      >
+                        + 自定义平台
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* PC Launch Timer & Save Binding Section */}
+                {isGameWork && (
+                  <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-850 space-y-3">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-neutral-300 font-semibold flex items-center gap-1.5">
+                        <Monitor className="w-3.5 h-3.5 text-sky-400" />
+                        <span>PC 启动计时、存档与离线成就配置</span>
+                      </span>
+                      {activePcSession?.work_id === workId && (
+                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium animate-pulse">
+                          运行计时中...
+                        </span>
+                      )}
+                    </div>
+
+                    {/* Exe launcher row */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs p-2.5 rounded-lg bg-neutral-900/70 border border-neutral-800/80">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] text-neutral-500">启动程序 (.exe)</div>
+                        <div className="font-mono text-[11px] text-neutral-200 truncate" title={currentExePath}>
+                          {currentExePath || '尚未绑定（绑定后可从 Looma 启动并自动累计时长）'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handlePickExeFile}
+                          disabled={savingPcConfig}
+                          className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[11px] font-medium transition-colors cursor-pointer"
+                        >
+                          选择 .exe
+                        </button>
+                        {currentExePath && (
+                          <button
+                            type="button"
+                            onClick={handleLaunchPcGame}
+                            disabled={launchingGame || !!activePcSession}
+                            className="px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <Play className="w-3 h-3 fill-current" />
+                            <span>{activePcSession?.work_id === workId ? '计时中' : '启动游戏'}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Save path row */}
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs p-2.5 rounded-lg bg-neutral-900/70 border border-neutral-800/80">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[11px] text-neutral-500">本地存档路径 (.sl2 / 存档文件)</div>
+                        <div className="font-mono text-[11px] text-neutral-200 truncate" title={currentSavePath}>
+                          {currentSavePath || '未绑定（支持艾尔登法环 ER0000.sl2 自动探测读取进度与时长）'}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handlePickSaveFile}
+                          disabled={savingPcConfig}
+                          className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[11px] font-medium transition-colors cursor-pointer"
+                        >
+                          选择存档
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleRefreshPcSave}
+                          disabled={refreshingSave}
+                          className="px-2.5 py-1 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          <RefreshCw className={`w-3 h-3 ${refreshingSave ? 'animate-spin' : ''}`} />
+                          <span>刷新存档时长</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Steam AppID row */}
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-[11px] text-neutral-400 shrink-0">Steam AppID:</span>
+                      <input
+                        type="text"
+                        value={pcAppidInput}
+                        onChange={(e) => setPcAppidInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveAppid();
+                          }
+                        }}
+                        placeholder="如 1245620 (用于关联学习版成就墙与实时弹窗)"
+                        className="flex-1 px-2.5 py-1 text-xs bg-neutral-900 border border-neutral-800 rounded-lg text-neutral-200 placeholder-neutral-500 font-mono focus:outline-none focus:border-emerald-500"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleSaveAppid}
+                        disabled={savingPcConfig}
+                        className="px-2.5 py-1 rounded-lg bg-neutral-800 hover:bg-neutral-700 text-neutral-200 text-[11px] font-medium transition-colors cursor-pointer"
+                      >
+                        保存 AppID
+                      </button>
+                    </div>
+
+                    {pcActionNotice && (
+                      <div className="text-[11px] text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-2.5 py-1.5">
+                        {pcActionNotice}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {/* Progress Tracking Section */}
                 <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-850 space-y-2">
                   <div className="flex items-center justify-between text-xs">
@@ -556,6 +975,7 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
                           ? new Date(act.last_played_at).toLocaleDateString()
                           : '未记录';
 
+                        const isPc = act.provider.startsWith('pc_');
                         return (
                           <div
                             key={act.id}
@@ -563,7 +983,13 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
                           >
                             <div className="flex items-center justify-between gap-2 flex-wrap">
                               <div className="flex items-center gap-2">
-                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-red-500/10 text-red-400 border border-red-500/20">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-bold border ${
+                                    isPc
+                                      ? 'bg-emerald-500/10 text-emerald-400 border-emerald-500/20'
+                                      : 'bg-red-500/10 text-red-400 border-red-500/20'
+                                  }`}
+                                >
                                   {act.source_label || (act.provider === 'switch_nx' ? 'Switch' : act.provider)}
                                 </span>
                                 <span className="font-mono text-emerald-400 font-bold text-sm">
@@ -578,13 +1004,14 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
 
                               <button
                                 onClick={() => {
+                                  const plat = act.provider === 'switch_nx' ? 'Switch' : 'PC';
                                   setExpDefaultType('completed');
-                                  setExpDefaultPlatform(act.source_label || 'Switch');
-                                  setExpDefaultNote(`Switch 累计游玩约 ${hours} 小时`);
+                                  setExpDefaultPlatform(act.source_label || plat);
+                                  setExpDefaultNote(`${plat} 累计游玩约 ${hours} 小时`);
                                   setShowExpModal(true);
                                 }}
                                 className="px-2.5 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 font-medium text-[11px] flex items-center gap-1 transition-colors cursor-pointer"
-                                title="以当前 Switch 游玩时长为参考，补录通关足迹"
+                                title="以当前游玩时长为参考，补录通关足迹"
                               >
                                 <Compass className="w-3 h-3" />
                                 <span>补录通关足迹</span>
@@ -594,7 +1021,9 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
                             <div className="flex items-center gap-3 text-[11px] text-neutral-400 flex-wrap">
                               <span>最近游玩: {lastPlayed}</span>
                               <span>•</span>
-                              <span className="font-mono text-[10px]">Title ID: {act.external_id}</span>
+                              <span className="font-mono text-[10px]">
+                                {isPc ? `AppID / Source ID: ${act.external_id}` : `Title ID: ${act.external_id}`}
+                              </span>
                             </div>
 
                             {isReset && (
@@ -609,6 +1038,110 @@ export const WorkDetailDrawer: React.FC<WorkDetailDrawerProps> = ({
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {/* Offline Steam Achievements Wall */}
+                {isGameWork && (loadingAchievements || workAchievements) && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h4 className="text-xs font-semibold text-neutral-200 uppercase tracking-wider flex items-center gap-1.5">
+                        <Trophy className="w-3.5 h-3.5 text-amber-400" />
+                        <span>
+                          离线成就墙
+                          {workAchievements
+                            ? ` (${workAchievements.unlocked_count} / ${workAchievements.total_count})`
+                            : ''}
+                        </span>
+                      </h4>
+                      {workAchievements && workAchievements.sources.length > 0 && (
+                        <div className="flex items-center gap-1">
+                          {workAchievements.sources.map((src) => (
+                            <span
+                              key={src}
+                              className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/20"
+                            >
+                              {src}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {loadingAchievements && !workAchievements ? (
+                      <div className="p-4 rounded-xl bg-neutral-950 border border-neutral-850 text-xs text-neutral-400">
+                        正在加载离线成就与中文详情...
+                      </div>
+                    ) : workAchievements ? (
+                      <div className="p-3.5 rounded-xl bg-neutral-950 border border-neutral-850 space-y-3">
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[11px] text-neutral-400">
+                            <span>达成率</span>
+                            <span className="font-mono text-amber-300 font-semibold">
+                              {workAchievements.total_count > 0
+                                ? `${Math.round(
+                                    (workAchievements.unlocked_count / workAchievements.total_count) * 100
+                                  )}%`
+                                : '0%'}
+                            </span>
+                          </div>
+                          <div className="w-full h-1.5 rounded-full bg-neutral-800 overflow-hidden">
+                            <div
+                              className="h-full bg-amber-400 rounded-full transition-all"
+                              style={{
+                                width: `${
+                                  workAchievements.total_count > 0
+                                    ? Math.min(
+                                        100,
+                                        (workAchievements.unlocked_count / workAchievements.total_count) * 100
+                                      )
+                                    : 0
+                                }%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+
+                        <div className="max-h-72 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-2 pr-1">
+                          {workAchievements.items.map((ach) => (
+                            <div
+                              key={ach.api_name}
+                              className={`p-2 rounded-lg border flex items-center gap-2.5 text-xs ${
+                                ach.achieved
+                                  ? 'bg-neutral-900/90 border-amber-500/30 text-neutral-100'
+                                  : 'bg-neutral-900/30 border-neutral-800/70 text-neutral-500 opacity-70'
+                              }`}
+                            >
+                              <div className="w-9 h-9 rounded shrink-0 bg-neutral-950 border border-neutral-800 overflow-hidden flex items-center justify-center">
+                                {ach.icon_url ? (
+                                  <img
+                                    src={ach.icon_url}
+                                    alt={ach.name}
+                                    className={`w-full h-full object-cover ${ach.achieved ? '' : 'grayscale opacity-50'}`}
+                                  />
+                                ) : (
+                                  <Trophy
+                                    className={`w-4 h-4 ${ach.achieved ? 'text-amber-400' : 'text-neutral-600'}`}
+                                  />
+                                )}
+                              </div>
+                              <div className="min-w-0 flex-1">
+                                <div className="font-semibold text-[11px] truncate">{ach.name}</div>
+                                <div className="text-[10px] text-neutral-400 line-clamp-1">
+                                  {ach.description || ach.api_name}
+                                </div>
+                                {ach.achieved && ach.unlock_time ? (
+                                  <div className="text-[9px] font-mono text-amber-300/80 mt-0.5">
+                                    {new Date(ach.unlock_time * 1000).toLocaleDateString()}
+                                    {ach.source ? ` · ${ach.source}` : ''}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 )}
 

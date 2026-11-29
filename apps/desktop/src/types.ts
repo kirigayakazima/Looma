@@ -439,6 +439,16 @@ export interface AutoMatchResult {
   matched_titles: string[];
 }
 
+export interface AutoMatchProgress {
+  current: number;
+  total: number;
+  work_id: string;
+  title: string;
+  matched_count: number;
+  failed_count: number;
+  skipped_count: number;
+}
+
 export interface AiServiceStatus {
   online: boolean;
   endpoint: string;
@@ -452,6 +462,115 @@ export interface AiGameAnalysis {
   english_title?: string | null;
   steam_appid?: string | null;
   switch_title_id?: string | null;
+}
+
+export interface ResolvedAchievement {
+  api_name: string;
+  name: string;
+  description: string;
+  icon_url?: string | null;
+  unlock_time?: number | null;
+  achieved: boolean;
+  source?: string | null;
+}
+
+export interface ParsedPcSave {
+  game_key: string;
+  steam_appid: string;
+  title_hint: string;
+  save_path: string;
+  playtime_seconds: number;
+  summary_label: string;
+  characters: {
+    slot: number;
+    name: string;
+    level: number;
+    playtime_seconds: number;
+  }[];
+  last_modified_at?: string | null;
+}
+
+export interface PcOfflineGameCandidate {
+  appid: string;
+  title: string;
+  sources: string[];
+  playtime_seconds: number;
+  playtime_hours: number;
+  save_path?: string | null;
+  save_summary?: string | null;
+  unlocked_achievements: number;
+  total_achievements?: number | null;
+  recent_achievements: ResolvedAchievement[];
+  last_played_at?: string | null;
+  match_status: SwitchGameMatchStatus;
+  matched_work_id?: string | null;
+  matched_work_title?: string | null;
+}
+
+export interface PcOfflineSyncPreview {
+  candidates: PcOfflineGameCandidate[];
+  total_found: number;
+  matched_count: number;
+  new_count: number;
+}
+
+export interface PcOfflineSyncItemDecision {
+  appid: string;
+  title: string;
+  playtime_seconds: number;
+  save_path?: string | null;
+  save_summary?: string | null;
+  unlocked_achievements: number;
+  total_achievements?: number | null;
+  last_played_at?: string | null;
+  sources: string[];
+  action: SwitchImportAction;
+}
+
+export interface PcOfflineSyncOutcome {
+  synced_records: number;
+  created_works: number;
+  updated_works: number;
+  skipped: number;
+}
+
+export interface WorkAchievementStatus {
+  appid: string;
+  game_name?: string | null;
+  unlocked_count: number;
+  total_count: number;
+  sources: string[];
+  items: ResolvedAchievement[];
+}
+
+export interface ActivePlaySession {
+  work_id: string;
+  work_title: string;
+  executable_path: string;
+  started_at_unix: number;
+}
+
+export interface PcSessionEvent {
+  active?: ActivePlaySession | null;
+  last_completed?: {
+    work_id: string;
+    work_title: string;
+    elapsed_seconds: number;
+    total_playtime_seconds: number;
+    launch_count: number;
+  } | null;
+}
+
+export interface AchievementToastPayload {
+  appid: string;
+  game_name: string;
+  api_name: string;
+  title: string;
+  description: string;
+  icon_url?: string | null;
+  unlocked_count: number;
+  total_count?: number | null;
+  source: string;
 }
 
 

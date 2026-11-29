@@ -35,3 +35,6 @@ Thumbs.db
 *.log
 
 # Local documentation & proprietary specs
+
+# Local Switch debugging dumps & NRO binaries
+ref-log/

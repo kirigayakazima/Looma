@@ -303,6 +303,44 @@ enum WorkCommands {
         #[arg(long, help = "Environment / emulator / notes")]
         environment: Option<String>,
     },
+    #[command(about = "Auto-match and download missing covers for game works")]
+    MatchCovers,
+    #[command(about = "Download from URL or import a local image file as a work's cover")]
+    SetCover {
+        #[arg(help = "Work Entity ID")]
+        id: String,
+        #[arg(long, help = "Remote image URL")]
+        url: Option<String>,
+        #[arg(long, help = "Local image file path")]
+        file: Option<PathBuf>,
+    },
+    #[command(about = "Refresh Steam titles and achievement cache for PC game works")]
+    RefreshPcMeta,
+    #[command(about = "Merge a duplicate same-platform work into a target work")]
+    Merge {
+        #[arg(help = "Target Work Entity ID to keep")]
+        keep_id: String,
+        #[arg(help = "Duplicate Work Entity ID to merge and remove")]
+        drop_id: String,
+    },
+    #[command(about = "Rename a work entity title")]
+    Rename {
+        #[arg(help = "Work Entity ID")]
+        id: String,
+        #[arg(help = "New title")]
+        title: String,
+    },
+    #[command(about = "Update PC Steam AppID, executable path, or save path (preserving omitted fields)")]
+    SetPcConfig {
+        #[arg(help = "Work Entity ID")]
+        id: String,
+        #[arg(long, help = "Steam AppID")]
+        appid: Option<String>,
+        #[arg(long, help = "Game executable path")]
+        exe: Option<String>,
+        #[arg(long, help = "Save file path")]
+        save: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -828,6 +866,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     created_exp.occurred_precision,
                     created_exp.id
                 );
+            }
+            WorkCommands::MatchCovers => {
+                let res = core.batch_auto_match_game_covers_with_progress("cli", |prog| {
+                    println!(
+                        "[{}/{}] {} (matched={}, failed={})",
+                        prog.current, prog.total, prog.title, prog.matched_count, prog.failed_count
+                    );
+                })?;
+                println!(
+                    "Cover match done: matched={}, skipped={}, failed={}",
+                    res.matched_count, res.skipped_count, res.failed_count
+                );
+            }
+            WorkCommands::SetCover { id, url, file } => {
+                if let Some(u) = url {
+                    let asset = core.download_and_set_work_cover("cli", &id, &u, true)?;
+                    println!("Set cover for {} from URL -> Asset {}", id, asset.id);
+                } else if let Some(f) = file {
+                    let asset = core.set_work_cover_from_file("cli", &id, &f, true)?;
+                    println!("Set cover for {} from file -> Asset {}", id, asset.id);
+                } else {
+                    return Err(Box::new(LoomaError::Validation("Specify --url or --file".to_string())));
+                }
+            }
+            WorkCommands::RefreshPcMeta => {
+                let cache_dir = core.steam_achievement_cache_dir()?;
+                let works = core.list_works(Some("game"), None)?;
+                let mut renamed = 0usize;
+                let mut cached = 0usize;
+                for mut w in works {
+                    let appid = match w.as_work_metadata().and_then(|m| m.type_metadata) {
+                        Some(TypeSpecificMetadata::Game(g)) => g.steam_appid,
+                        _ => None,
+                    };
+                    let Some(appid) = appid else { continue };
+                    let schema = looma_core::pc_offline::get_or_fetch_steam_schema(&cache_dir, &appid, true);
+                    if let Some(sc) = schema {
+                        cached += 1;
+                        if w.title.starts_with("Steam Game ") {
+                            if let Some(ref gn) = sc.game_name {
+                                if !gn.trim().is_empty() {
+                                    println!("Renaming work {} ({}) -> {}", w.id, w.title, gn);
+                                    w.title = gn.trim().to_string();
+                                    w.updated_at = Utc::now();
+                                    core.update_entity("cli", &w)?;
+                                    renamed += 1;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(status) = core.get_work_achievements(&w.id, true)? {
+                        let total = (status.total_count > 0).then_some(status.total_count);
+                        core.record_unlocked_achievement_for_appid(
+                            "cli",
+                            &appid,
+                            status.unlocked_count,
+                            total,
+                            &status.sources,
+                        )?;
+                        println!(
+                            "Refreshed achievements for {} [AppID {}]: {}/{}",
+                            status.game_name.as_deref().unwrap_or(&w.title),
+                            appid,
+                            status.unlocked_count,
+                            status.total_count
+                        );
+                    }
+                }
+                println!("RefreshPcMeta complete: schemas={}, renamed={}", cached, renamed);
+            }
+            WorkCommands::Merge { keep_id, drop_id } => {
+                let merged = core.merge_same_platform_works("cli", &keep_id, &drop_id)?;
+                println!("Merged {} into {} ({})", drop_id, merged.id, merged.title);
+            }
+            WorkCommands::Rename { id, title } => {
+                let mut entity = core.get_entity(&id)?
+                    .ok_or_else(|| Box::new(LoomaError::NotFound(format!("Work entity not found: {id}"))))?;
+                let old_title = entity.title.clone();
+                entity.title = title.trim().to_string();
+                entity.updated_at = Utc::now();
+                core.update_entity("cli", &entity)?;
+                println!("Renamed {} : {} -> {}", id, old_title, entity.title);
+            }
+            WorkCommands::SetPcConfig { id, appid, exe, save } => {
+                let entity = core.get_entity(&id)?
+                    .ok_or_else(|| Box::new(LoomaError::NotFound(format!("Work entity not found: {id}"))))?;
+                let existing = match entity.as_work_metadata().and_then(|m| m.type_metadata) {
+                    Some(TypeSpecificMetadata::Game(g)) => g,
+                    _ => GameSpecificMeta::default(),
+                };
+                let final_appid = appid.or(existing.steam_appid);
+                let final_exe = exe.or(existing.executable_path);
+                let final_save = save.or(existing.save_path);
+                let updated = core.update_work_pc_config("cli", &id, final_appid, final_exe, final_save)?;
+                println!("Updated PC config for {} ({})", updated.id, updated.title);
             }
         },
 

@@ -1,4 +1,5 @@
 use looma_core::models::*;
+use looma_core::pc_offline::*;
 use looma_core::LoomaCore;
 use looma_database::LoomaDb;
 use std::sync::Arc;
@@ -285,4 +286,311 @@ fn test_switch_nx_lenient_fields_and_error_handling() {
     let preview = core.preview_switch_import(lenient_json, None).unwrap();
     assert_eq!(preview.games[0].playtime_seconds, 3600);
     assert_eq!(preview.games[0].launches, Some(10));
+}
+
+#[test]
+fn test_switch_create_sets_platform_and_update_work_platforms() {
+    let (_dir, core) = setup_test_core();
+
+    let json_content = r#"{
+        "exportTimestamp": 1700000000,
+        "users": [
+            {
+                "id": "u_switch",
+                "name": "Yuna",
+                "titles": [
+                    {
+                        "id": "010013C00E930000",
+                        "name": "空洞骑士：丝之歌",
+                        "summary": {
+                            "firstPlayed": 1784375672,
+                            "lastPlayed": 1795839350,
+                            "playtime": 9360,
+                            "launches": 7
+                        }
+                    }
+                ]
+            }
+        ]
+    }"#;
+
+    let preview = core.preview_switch_import(json_content, None).unwrap();
+    let g = &preview.games[0];
+
+    let decision = SwitchImportDecision {
+        file_sha256: preview.file_sha256.clone(),
+        selected_user_id: preview.selected_user_id.clone(),
+        user_label: Some("Switch (Yuna)".to_string()),
+        source_exported_at: preview.export_timestamp,
+        items: vec![SwitchImportItemDecision {
+            external_id: g.external_id.clone(),
+            title_hint: g.title_name.clone(),
+            playtime_seconds: g.playtime_seconds,
+            launch_count: g.launches,
+            first_played_at: g.first_played_at,
+            last_played_at: g.last_played_at,
+            action: SwitchImportAction::CreateNewWork {
+                title: g.title_name.clone(),
+            },
+        }],
+    };
+
+    let outcome = core.commit_switch_import("test-actor", &decision).unwrap();
+    assert_eq!(outcome.created_works, 1);
+    assert_eq!(outcome.imported_records, 1);
+
+    // Verify list_all_game_activities returns the imported record
+    let all_acts = core.list_all_game_activities().unwrap();
+    assert_eq!(all_acts.len(), 1);
+    assert_eq!(all_acts[0].external_id, "010013c00e930000");
+    assert_eq!(all_acts[0].playtime_seconds, 9360);
+
+    let work_id = all_acts[0].work_id.clone();
+    let created_work = core.get_entity(&work_id).unwrap().unwrap();
+    let meta = created_work.as_work_metadata().unwrap();
+    assert_eq!(
+        meta.type_metadata,
+        Some(TypeSpecificMetadata::Game(GameSpecificMeta {
+            platform: Some(vec!["Switch".to_string()]),
+            ..Default::default()
+        }))
+    );
+
+    // Attach developer metadata and verify update_work_platforms preserves it while deduplicating
+    core.update_work_type_metadata(
+        "test-actor",
+        &work_id,
+        Some(TypeSpecificMetadata::Game(GameSpecificMeta {
+            platform: Some(vec!["Switch".to_string()]),
+            developer: Some("Team Cherry".to_string()),
+            ..Default::default()
+        })),
+    )
+    .unwrap();
+
+    let updated = core
+        .update_work_platforms(
+            "test-actor",
+            &work_id,
+            vec![
+                "PC".to_string(),
+                "Switch".to_string(),
+                "PS5".to_string(),
+                "pc".to_string(),
+                "   ".to_string(),
+            ],
+        )
+        .unwrap();
+
+    let updated_meta = updated.as_work_metadata().unwrap();
+    assert_eq!(
+        updated_meta.type_metadata,
+        Some(TypeSpecificMetadata::Game(GameSpecificMeta {
+            platform: Some(vec!["PC".to_string(), "Switch".to_string(), "PS5".to_string()]),
+            developer: Some("Team Cherry".to_string()),
+            publisher: None,
+            engine: None,
+            ..Default::default()
+        }))
+    );
+}
+
+#[test]
+fn test_pc_offline_sync_config_and_launch_session() {
+    let (_dir, core) = setup_test_core();
+
+    let work = core
+        .create_work(
+            "test-actor",
+            "艾尔登法环",
+            WorkType::Game,
+            RecordStatus::InProgress,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let configured = core
+        .update_work_pc_config(
+            "test-actor",
+            &work.id,
+            Some("1245620".to_string()),
+            Some("D:\\Games\\EldenRing\\eldenring.exe".to_string()),
+            Some("C:\\Saves\\ER0000.sl2".to_string()),
+        )
+        .unwrap();
+
+    assert_eq!(
+        configured.as_work_metadata().and_then(|m| m.type_metadata),
+        Some(TypeSpecificMetadata::Game(GameSpecificMeta {
+            steam_appid: Some("1245620".to_string()),
+            executable_path: Some("D:\\Games\\EldenRing\\eldenring.exe".to_string()),
+            save_path: Some("C:\\Saves\\ER0000.sl2".to_string()),
+            ..Default::default()
+        }))
+    );
+
+    let decision = PcOfflineSyncItemDecision {
+        appid: "1245620".to_string(),
+        title: "艾尔登法环".to_string(),
+        playtime_seconds: 17153,
+        save_path: Some("C:\\Saves\\ER0000.sl2".to_string()),
+        save_summary: Some("FX · Lv.29".to_string()),
+        unlocked_achievements: 2,
+        total_achievements: Some(42),
+        last_played_at: None,
+        sources: vec!["CODEX".to_string(), "ER0000.sl2".to_string()],
+        action: SwitchImportAction::LinkExistingWork {
+            work_id: work.id.clone(),
+        },
+    };
+
+    let outcome = core.commit_pc_offline_sync("test-actor", &[decision]).unwrap();
+    assert_eq!(outcome.updated_works, 1);
+    assert_eq!(outcome.synced_records, 2);
+    assert_eq!(outcome.created_works, 0);
+    assert_eq!(outcome.skipped, 0);
+
+    let after_sync = core.get_entity(&work.id).unwrap().unwrap();
+    let meta_after = after_sync.as_work_metadata().unwrap();
+    let progress = meta_after.progress.unwrap();
+    assert_eq!(progress.position, 2.0);
+    assert_eq!(progress.total_positions, Some(42.0));
+    assert_eq!(progress.unit.as_deref(), Some("成就"));
+
+    let acts = core.list_game_activities_for_work(&work.id).unwrap();
+    assert!(acts.iter().any(|a| a.provider == "pc_save" && a.playtime_seconds == 17153));
+    assert!(acts.iter().any(|a| a.provider == "pc_emu"));
+
+    let s1 = core
+        .record_pc_launch_session("test-actor", &work.id, 1800)
+        .unwrap();
+    assert_eq!(s1.provider, "pc_local");
+    assert_eq!(s1.playtime_seconds, 1800);
+    assert_eq!(s1.launch_count, Some(1));
+
+    let s2 = core
+        .record_pc_launch_session("test-actor", &work.id, 600)
+        .unwrap();
+    assert_eq!(s2.playtime_seconds, 2400);
+    assert_eq!(s2.launch_count, Some(2));
+}
+
+#[test]
+fn test_same_platform_merge_and_cross_platform_isolation() {
+    let (_dir, core) = setup_test_core();
+
+    // 1. Create a PC work ("魔法少女的魔女审判" / manosaba_game) and a Switch work ("魔法少女的魔女审判")
+    let pc_work = core
+        .create_work("test-actor", "魔法少女的魔女审判", WorkType::Game, RecordStatus::InProgress, None, None)
+        .unwrap();
+    core.update_work_platforms("test-actor", &pc_work.id, vec!["PC".to_string()])
+        .unwrap();
+
+    // Switch preview must NOT match the PC-only work by title
+    let switch_json = r#"{
+        "exportTimestamp": 1700000000,
+        "users": [
+            {
+                "id": "u_sw",
+                "name": "Player",
+                "titles": [
+                    {
+                        "id": "01006c5027060000",
+                        "name": "魔法少女的魔女审判",
+                        "summary": { "playtime": 2400, "launches": 2 }
+                    },
+                    {
+                        "id": "010058500b3e0000",
+                        "name": "Labyrinth of Refrain: Coven of Dusk",
+                        "summary": { "playtime": 174, "launches": 1 }
+                    },
+                    {
+                        "id": "010055f00b5f6000",
+                        "name": "COVEN AND LABYRINTH OF REFRAIN (TC Ver.)",
+                        "summary": { "playtime": 2580, "launches": 3 }
+                    }
+                ]
+            }
+        ]
+    }"#;
+
+    let preview = core.preview_switch_import(switch_json, None).unwrap();
+    let witch_cand = preview
+        .games
+        .iter()
+        .find(|g| g.external_id == "01006c5027060000")
+        .unwrap();
+    assert_eq!(witch_cand.match_status, SwitchGameMatchStatus::NewGame);
+    assert_eq!(witch_cand.matched_work_id, None);
+
+    // Import all 3 as Switch works
+    let items: Vec<SwitchImportItemDecision> = preview
+        .games
+        .iter()
+        .map(|g| SwitchImportItemDecision {
+            external_id: g.external_id.clone(),
+            title_hint: g.title_name.clone(),
+            playtime_seconds: g.playtime_seconds,
+            launch_count: g.launches,
+            first_played_at: g.first_played_at,
+            last_played_at: g.last_played_at,
+            action: SwitchImportAction::CreateNewWork {
+                title: g.title_name.clone(),
+            },
+        })
+        .collect();
+    core.commit_switch_import(
+        "test-actor",
+        &SwitchImportDecision {
+            file_sha256: preview.file_sha256.clone(),
+            selected_user_id: preview.selected_user_id.clone(),
+            user_label: None,
+            source_exported_at: preview.export_timestamp,
+            items,
+        },
+    )
+    .unwrap();
+
+    let all_acts = core.list_all_game_activities().unwrap();
+    let sw_witch_id = all_acts
+        .iter()
+        .find(|a| a.external_id == "01006c5027060000")
+        .unwrap()
+        .work_id
+        .clone();
+    let sw_refrain_us_id = all_acts
+        .iter()
+        .find(|a| a.external_id == "010058500b3e0000")
+        .unwrap()
+        .work_id
+        .clone();
+    let sw_refrain_tc_id = all_acts
+        .iter()
+        .find(|a| a.external_id == "010055f00b5f6000")
+        .unwrap()
+        .work_id
+        .clone();
+
+    // 2. Cross-platform merge (PC vs Switch) MUST be refused
+    let cross_res = core.merge_same_platform_works("test-actor", &pc_work.id, &sw_witch_id);
+    assert!(
+        matches!(cross_res, Err(looma_core::LoomaError::Validation(_))),
+        "Expected Validation error on cross-platform merge, got: {:?}",
+        cross_res
+    );
+    assert!(core.get_entity(&pc_work.id).unwrap().is_some());
+    assert!(core.get_entity(&sw_witch_id).unwrap().is_some());
+
+    // 3. Same-platform merge (Switch + Switch) succeeds and migrates activities
+    let merged = core
+        .merge_same_platform_works("test-actor", &sw_refrain_tc_id, &sw_refrain_us_id)
+        .unwrap();
+    assert_eq!(merged.id, sw_refrain_tc_id);
+    assert!(core.get_entity(&sw_refrain_us_id).unwrap().is_none());
+
+    let tc_acts = core.list_game_activities_for_work(&sw_refrain_tc_id).unwrap();
+    assert_eq!(tc_acts.len(), 2);
+    let total_secs: u64 = tc_acts.iter().map(|a| a.playtime_seconds).sum();
+    assert_eq!(total_secs, 2754);
 }
