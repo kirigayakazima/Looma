@@ -1418,7 +1418,121 @@ impl LoomaCore {
         Vec::new()
     }
 
+    pub(crate) fn parse_kuaikan_search_hits(val: &serde_json::Value) -> Vec<(String, String, String, String)> {
+        let mut hits = Vec::new();
+        if let Some(arr) = val.pointer("/data/hit").and_then(|v| v.as_array()) {
+            for item in arr.iter().take(6) {
+                let id = match item.get("id") {
+                    Some(v) if v.is_u64() => v.as_u64().map(|n| n.to_string()),
+                    Some(v) if v.is_i64() => v.as_i64().filter(|&n| n > 0).map(|n| n.to_string()),
+                    Some(v) => v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+                    None => None,
+                };
+                let Some(id_str) = id else { continue };
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let img = item
+                    .get("vertical_image_url")
+                    .or_else(|| item.get("cover_image_url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if title.is_empty() || img.is_empty() {
+                    continue;
+                }
+                let secure_url = if img.starts_with("http://") {
+                    img.replacen("http://", "https://", 1)
+                } else {
+                    img.to_string()
+                };
+                let count_desc = item
+                    .get("comics_count")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| format!("共 {c} 话"))
+                    .unwrap_or_default();
+                hits.push((id_str, title, count_desc, secure_url));
+            }
+        }
+        hits
+    }
+
+    fn search_kuaikan_manga_covers(
+        agent: &ureq::Agent,
+        query: &str,
+    ) -> Vec<(String, String, String, String)> {
+        let encoded = Self::percent_encode(query);
+        let url = format!("https://www.kuaikanmanhua.com/v1/search/topic?q={encoded}&f=3&size=5");
+        let Ok(resp) = agent
+            .get(&url)
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .call()
+        else {
+            return Vec::new();
+        };
+        if resp.status() != 200 {
+            return Vec::new();
+        }
+        let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) else {
+            return Vec::new();
+        };
+        Self::parse_kuaikan_search_hits(&val)
+    }
+
+    fn extract_bangumi_items(items: &[serde_json::Value]) -> Vec<(String, String, String)> {
+        let mut hits = Vec::new();
+        for item in items.iter().take(6) {
+            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let name_cn = item.get("name_cn").and_then(|v| v.as_str()).unwrap_or("");
+            let img_url = item
+                .get("images")
+                .and_then(|img| img.get("large").or_else(|| img.get("common")))
+                .or_else(|| item.get("image"))
+                .and_then(|v| v.as_str());
+            if let Some(u) = img_url {
+                if !u.is_empty() {
+                    let secure_url = if u.starts_with("http://") {
+                        u.replacen("http://", "https://", 1)
+                    } else {
+                        u.to_string()
+                    };
+                    if !hits.iter().any(|(_, _, url)| url == &secure_url) {
+                        hits.push((name.to_string(), name_cn.to_string(), secure_url));
+                    }
+                }
+            }
+        }
+        hits
+    }
+
     fn search_bangumi_covers(agent: &ureq::Agent, query: &str, subject_type: u8) -> Vec<(String, String, String)> {
+        // Prefer Bangumi v0 search endpoint (better Chinese/alias recall across Manga/Anime/Game)
+        let v0_body = serde_json::json!({
+            "keyword": query,
+            "filter": { "type": [subject_type] }
+        })
+        .to_string();
+        if let Ok(resp) = agent
+            .post("https://api.bgm.tv/v0/search/subjects?limit=6")
+            .set("User-Agent", "Looma/0.6 (+https://github.com/kirigayakazima/Looma)")
+            .set("Content-Type", "application/json")
+            .send_string(&v0_body)
+        {
+            if resp.status() == 200 {
+                if let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) {
+                    if let Some(list) = val.get("data").and_then(|v| v.as_array()) {
+                        let hits = Self::extract_bangumi_items(list);
+                        if !hits.is_empty() {
+                            return hits;
+                        }
+                    }
+                }
+            }
+        }
+
         let encoded = Self::percent_encode(query);
         let bgm_url = format!("https://api.bgm.tv/search/subject/{encoded}?type={subject_type}");
         let Ok(resp) = agent
@@ -1434,28 +1548,10 @@ impl LoomaCore {
         let Ok(val) = serde_json::from_reader::<_, serde_json::Value>(resp.into_reader()) else {
             return Vec::new();
         };
-        let mut hits = Vec::new();
         if let Some(list) = val.get("list").and_then(|v| v.as_array()) {
-            for item in list.iter().take(6) {
-                let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                let name_cn = item.get("name_cn").and_then(|v| v.as_str()).unwrap_or("");
-                let img_url = item
-                    .get("images")
-                    .and_then(|img| img.get("large").or_else(|| img.get("common")))
-                    .and_then(|v| v.as_str());
-                if let Some(u) = img_url {
-                    if !u.is_empty() {
-                        let secure_url = if u.starts_with("http://") {
-                            u.replacen("http://", "https://", 1)
-                        } else {
-                            u.to_string()
-                        };
-                        hits.push((name.to_string(), name_cn.to_string(), secure_url));
-                    }
-                }
-            }
+            return Self::extract_bangumi_items(list);
         }
-        hits
+        Vec::new()
     }
 
     fn extract_largest_png_from_exe(exe_path: &Path) -> Option<Vec<u8>> {
@@ -1605,6 +1701,10 @@ impl LoomaCore {
             "steam"
         } else if url.contains("yurari.moe") || url.contains("hikarinagi.org") {
             "hikarinagi"
+        } else if url.contains("v3mh.com") || url.contains("kuaikanmanhua.com") {
+            "kuaikan"
+        } else if url.contains("acimg.cn") || url.contains("ac.qq.com") {
+            "ac_qq"
         } else if url.contains("bgm.tv") {
             "bangumi"
         } else if url.contains("vndb.org") {
@@ -1810,6 +1910,25 @@ impl LoomaCore {
                         };
                         candidates.push(CoverCandidate {
                             provider: "hikarinagi".to_string(),
+                            title,
+                            image_url: cover_url,
+                            aspect_ratio: "2:3".to_string(),
+                            description: Some(desc),
+                        });
+                    }
+                }
+
+                for (id, title, count_desc, cover_url) in
+                    Self::search_kuaikan_manga_covers(&agent, &query_text)
+                {
+                    if !candidates.iter().any(|c| c.image_url == cover_url) {
+                        let desc = if count_desc.is_empty() {
+                            format!("快看漫画库 | ID: {id}")
+                        } else {
+                            format!("快看漫画库 | {count_desc} (ID: {id})")
+                        };
+                        candidates.push(CoverCandidate {
+                            provider: "kuaikan".to_string(),
                             title,
                             image_url: cover_url,
                             aspect_ratio: "2:3".to_string(),
@@ -5953,5 +6072,27 @@ mod cover_matching_tests {
         assert_eq!(instant_hits.len(), 1);
         assert_eq!(instant_hits[0].0, "6200");
         assert_eq!(instant_hits[0].3, "https://imagesp.yurari.moe/images/test.webp");
+    }
+
+    #[test]
+    fn test_parse_kuaikan_search_hits() {
+        let sample = serde_json::json!({
+            "code": 200,
+            "data": {
+                "hit": [
+                    {
+                        "id": 22985,
+                        "title": "地球第一剑",
+                        "vertical_image_url": "https://hs1-f2.v3mh.com/image/240514/jguyDxKHC.webp-w320.w",
+                        "comics_count": 260
+                    }
+                ]
+            }
+        });
+        let hits = LoomaCore::parse_kuaikan_search_hits(&sample);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, "22985");
+        assert_eq!(hits[0].1, "地球第一剑");
+        assert_eq!(hits[0].2, "共 260 话");
     }
 }
