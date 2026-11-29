@@ -1070,6 +1070,86 @@ async fn analyze_game_with_ai(
 }
 
 #[tauri::command]
+async fn get_bangumi_sync_status(
+    state: State<'_, AppState>,
+) -> Result<BangumiSyncStatus, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.get_bangumi_sync_status())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn save_bangumi_sync_config(
+    token: Option<String>,
+    privacy_mode: BangumiPrivacyMode,
+    conflict_policy: BangumiConflictPolicy,
+    sync_manga: bool,
+    sync_games: bool,
+    sync_anime: bool,
+    state: State<'_, AppState>,
+) -> Result<BangumiSyncStatus, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.save_bangumi_sync_config(
+            "desktop",
+            token,
+            privacy_mode,
+            conflict_policy,
+            sync_manga,
+            sync_games,
+            sync_anime,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn clear_bangumi_sync_config(state: State<'_, AppState>) -> Result<(), String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || core.clear_bangumi_sync_config("desktop"))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn preview_bangumi_sync(
+    include_manga: Option<bool>,
+    include_games: Option<bool>,
+    include_anime: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<BangumiSyncPreview, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.preview_bangumi_sync(include_manga, include_games, include_anime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn execute_bangumi_sync(
+    mode: BangumiSyncMode,
+    include_manga: Option<bool>,
+    include_games: Option<bool>,
+    include_anime: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<BangumiSyncExecutionResult, String> {
+    let core = state.core.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.execute_bangumi_sync("desktop", mode, include_manga, include_games, include_anime)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn detect_game_candidates(
     root_path: String,
     state: State<'_, AppState>,
@@ -1364,7 +1444,12 @@ pub fn run() {
             fetch_cover_candidates,
             batch_auto_match_game_covers,
             check_ai_service_status,
-            analyze_game_with_ai
+            analyze_game_with_ai,
+            get_bangumi_sync_status,
+            save_bangumi_sync_config,
+            clear_bangumi_sync_config,
+            preview_bangumi_sync,
+            execute_bangumi_sync
         ])
         .run(tauri::generate_context!())
     {

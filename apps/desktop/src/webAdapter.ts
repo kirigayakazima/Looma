@@ -1289,6 +1289,83 @@ export function initWebMockAdapter() {
         return webVault.listExperiencesForWork(args.workId || args.work_id);
       case 'archive_experience':
         return webVault.archiveExperience(args.id);
+      case 'get_bangumi_sync_status':
+        return {
+          configured: false,
+          token_preview: null,
+          user_id: null,
+          username: null,
+          nickname: null,
+          privacy_mode: 'nsfw_private',
+          conflict_policy: 'conservative_merge',
+          sync_manga: true,
+          sync_games: true,
+          sync_anime: true,
+          last_synced_at: null,
+          bound_counts: {
+            manga_bound: 0,
+            manga_unbound: 0,
+            game_bound: 0,
+            game_unbound: 0,
+            anime_bound: 0,
+            anime_unbound: 0,
+          },
+          cached_nsfw_count: 0,
+        };
+      case 'save_bangumi_sync_config':
+        return {
+          configured: true,
+          token_preview: 'demo...demo',
+          user_id: 0,
+          username: 'demo',
+          nickname: 'Web Demo User',
+          privacy_mode: args.privacyMode || 'nsfw_private',
+          conflict_policy: args.conflictPolicy || 'conservative_merge',
+          sync_manga: args.syncManga ?? true,
+          sync_games: args.syncGames ?? true,
+          sync_anime: args.syncAnime ?? true,
+          last_synced_at: null,
+          bound_counts: {
+            manga_bound: 0,
+            manga_unbound: 0,
+            game_bound: 0,
+            game_unbound: 0,
+            anime_bound: 0,
+            anime_unbound: 0,
+          },
+          cached_nsfw_count: 0,
+        };
+      case 'clear_bangumi_sync_config':
+        return null;
+      case 'preview_bangumi_sync':
+        return {
+          username: 'demo',
+          nickname: 'Web Demo User',
+          privacy_mode: 'nsfw_private',
+          conflict_policy: 'conservative_merge',
+          push_create_count: 0,
+          push_update_count: 0,
+          pull_create_count: 0,
+          pull_update_count: 0,
+          in_sync_count: 0,
+          skipped_unbound_count: 0,
+          items: [],
+        };
+      case 'execute_bangumi_sync':
+        return {
+          mode: args.mode || 'bidirectional',
+          pushed_created: 0,
+          pushed_updated: 0,
+          pulled_created: 0,
+          pulled_updated: 0,
+          in_sync: 0,
+          skipped_unbound: 0,
+          nsfw_private_count: 0,
+          public_count: 0,
+          errors: [],
+          duration_ms: 10,
+          synced_at: new Date().toISOString(),
+        };
       default:
         console.warn(`[Web Mock IPC] Unhandled cmd: ${cmd}`, args);
         return null;

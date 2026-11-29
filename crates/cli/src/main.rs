@@ -92,6 +92,12 @@ enum Commands {
     #[command(about = "Generate AI smart insights and relationship suggestions")]
     Suggest(SuggestArgs),
 
+    #[command(about = "Bangumi (bgm.tv) bidirectional collection and progress sync")]
+    Bangumi {
+        #[command(subcommand)]
+        action: BangumiCommands,
+    },
+
     #[command(about = "Run Model Context Protocol (MCP) server over stdio for AI agents")]
     Mcp,
 }
@@ -474,6 +480,62 @@ struct BackupArgs {
 struct DoctorArgs {
     #[arg(short, long, help = "Mark missing files and run SQLite VACUUM compaction")]
     clean: bool,
+}
+
+#[derive(Subcommand)]
+enum BangumiCommands {
+    #[command(about = "Show Bangumi sync configuration status and vault binding counts")]
+    Status,
+    #[command(about = "Save and verify Bangumi Personal Access Token locally in .looma/bangumi_sync.json")]
+    Login {
+        #[arg(long, help = "Bangumi Personal Access Token (prefer --token-env for shell safety)")]
+        token: Option<String>,
+        #[arg(long, help = "Environment variable name holding Bangumi Personal Access Token")]
+        token_env: Option<String>,
+        #[arg(long, default_value = "nsfw-private", help = "Privacy policy: nsfw-private | all-private | all-public")]
+        privacy: String,
+        #[arg(long, default_value = "conservative", help = "Conflict policy: conservative | prefer-remote | prefer-local")]
+        policy: String,
+    },
+    #[command(about = "Disconnect local Bangumi token config")]
+    Logout,
+    #[command(about = "Preview sync diff between Looma vault and Bangumi without making writes")]
+    Preview {
+        #[arg(long, help = "Only include manga")]
+        manga_only: bool,
+        #[arg(long, help = "Only include games")]
+        games_only: bool,
+        #[arg(long, help = "Only include anime")]
+        anime_only: bool,
+    },
+    #[command(about = "Execute Bangumi synchronization")]
+    Sync {
+        #[arg(long, default_value = "bidirectional", help = "Sync mode: bidirectional | push-only | pull-only")]
+        mode: String,
+        #[arg(long, help = "Only sync manga")]
+        manga_only: bool,
+        #[arg(long, help = "Only sync games")]
+        games_only: bool,
+        #[arg(long, help = "Only sync anime")]
+        anime_only: bool,
+    },
+    #[command(about = "Bind verified Bangumi subject IDs to local works from a JSON array file")]
+    BindJson {
+        #[arg(help = "Path to JSON array of {work_id, subject_id, title, subject_type, nsfw}")]
+        file: PathBuf,
+    },
+}
+
+fn resolve_bangumi_scope(
+    manga_only: bool,
+    games_only: bool,
+    anime_only: bool,
+) -> (Option<bool>, Option<bool>, Option<bool>) {
+    if manga_only || games_only || anime_only {
+        (Some(manga_only), Some(games_only), Some(anime_only))
+    } else {
+        (None, None, None)
+    }
 }
 
 fn resolve_default_vault_path(custom: Option<PathBuf>) -> PathBuf {
@@ -1782,6 +1844,142 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 println!("Applied {} smart suggestions successfully!", applied_count);
+            }
+        }
+
+        Commands::Bangumi { action } => match action {
+            BangumiCommands::Status => {
+                let st = core.get_bangumi_sync_status()?;
+                println!("Bangumi Sync Status:");
+                println!("  Configured:     {}", st.configured);
+                println!("  Account:        {} (uid={:?}, username={:?})", st.nickname.as_deref().unwrap_or("-"), st.user_id, st.username);
+                println!("  Token Preview:  {}", st.token_preview.as_deref().unwrap_or("-"));
+                println!("  Privacy Mode:   {}", st.privacy_mode.as_str());
+                println!("  Conflict Mode:  {}", st.conflict_policy.as_str());
+                println!("  NSFW Cached:    {} subjects", st.cached_nsfw_count);
+                println!("  Last Synced At: {:?}", st.last_synced_at.map(|d| d.to_rfc3339()));
+                println!(
+                    "  Bound Counts:   manga={}/{} | games={}/{} | anime={}/{}",
+                    st.bound_counts.manga_bound,
+                    st.bound_counts.manga_bound + st.bound_counts.manga_unbound,
+                    st.bound_counts.game_bound,
+                    st.bound_counts.game_bound + st.bound_counts.game_unbound,
+                    st.bound_counts.anime_bound,
+                    st.bound_counts.anime_bound + st.bound_counts.anime_unbound,
+                );
+            }
+            BangumiCommands::Login {
+                token,
+                token_env,
+                privacy,
+                policy,
+            } => {
+                let resolved_token = if let Some(env_name) = token_env {
+                    Some(std::env::var(&env_name).map_err(|_| {
+                        LoomaError::Validation(format!("Environment variable '{env_name}' is not set"))
+                    })?)
+                } else {
+                    token
+                };
+                let priv_mode = BangumiPrivacyMode::parse(&privacy)
+                    .map_err(LoomaError::Validation)?;
+                let conf_policy = BangumiConflictPolicy::parse(&policy)
+                    .map_err(LoomaError::Validation)?;
+                let st = core.save_bangumi_sync_config(
+                    "cli",
+                    resolved_token,
+                    priv_mode,
+                    conf_policy,
+                    true,
+                    true,
+                    true,
+                )?;
+                println!("Bangumi login saved!");
+                println!("  User:     {} (uid={:?})", st.nickname.as_deref().unwrap_or("-"), st.user_id);
+                println!("  Token:    {}", st.token_preview.as_deref().unwrap_or("-"));
+                println!("  Privacy:  {}", st.privacy_mode.as_str());
+                println!("  Policy:   {}", st.conflict_policy.as_str());
+            }
+            BangumiCommands::Logout => {
+                core.clear_bangumi_sync_config("cli")?;
+                println!("Cleared local Bangumi sync configuration.");
+            }
+            BangumiCommands::Preview {
+                manga_only,
+                games_only,
+                anime_only,
+            } => {
+                let (m, g, a) = resolve_bangumi_scope(manga_only, games_only, anime_only);
+                let prev = core.preview_bangumi_sync(m, g, a)?;
+                println!(
+                    "Bangumi Sync Preview for {} ({}) [privacy={}, policy={}]",
+                    prev.nickname.as_deref().unwrap_or(&prev.username),
+                    prev.username,
+                    prev.privacy_mode.as_str(),
+                    prev.conflict_policy.as_str()
+                );
+                println!("  Push Create:     {}", prev.push_create_count);
+                println!("  Push Update:     {}", prev.push_update_count);
+                println!("  Pull Create:     {}", prev.pull_create_count);
+                println!("  Pull Update:     {}", prev.pull_update_count);
+                println!("  Already In Sync: {}", prev.in_sync_count);
+                println!("  Skipped Unbound: {}", prev.skipped_unbound_count);
+                let actionable: Vec<_> = prev
+                    .items
+                    .iter()
+                    .filter(|i| i.action != BangumiSyncActionKind::InSync)
+                    .collect();
+                if !actionable.is_empty() {
+                    println!("\nSample Diff Items (first 25 of {}):", actionable.len());
+                    for item in actionable.iter().take(25) {
+                        println!(
+                            "  [{:?}] ({}) {} | sid={:?} | {} -> {}",
+                            item.action,
+                            item.work_type,
+                            item.title,
+                            item.subject_id,
+                            item.local_status.as_deref().unwrap_or("-"),
+                            item.remote_status.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+            }
+            BangumiCommands::Sync {
+                mode,
+                manga_only,
+                games_only,
+                anime_only,
+            } => {
+                let sync_mode = BangumiSyncMode::parse(&mode)
+                    .map_err(LoomaError::Validation)?;
+                let (m, g, a) = resolve_bangumi_scope(manga_only, games_only, anime_only);
+                println!("Executing Bangumi sync (mode={})...", sync_mode.as_str());
+                let res = core.execute_bangumi_sync("cli", sync_mode, m, g, a)?;
+                println!("Bangumi Sync Complete ({} ms):", res.duration_ms);
+                println!("  Pushed Created:  {}", res.pushed_created);
+                println!("  Pushed Updated:  {}", res.pushed_updated);
+                println!("  Pulled Created:  {}", res.pulled_created);
+                println!("  Pulled Updated:  {}", res.pulled_updated);
+                println!("  Already In Sync: {}", res.in_sync);
+                println!("  Skipped Unbound: {}", res.skipped_unbound);
+                println!("  Marked Private:  {} (Public: {})", res.nsfw_private_count, res.public_count);
+                println!("  Errors:          {}", res.errors.len());
+                for err in res.errors.iter().take(20) {
+                    eprintln!("  ERR: {err}");
+                }
+            }
+            BangumiCommands::BindJson { file } => {
+                let raw = std::fs::read_to_string(&file)?;
+                let entries: Vec<BangumiGameBindEntry> = serde_json::from_str(&raw)?;
+                let res = core.bind_bangumi_subjects("cli", &entries)?;
+                println!("Bangumi Bind Complete:");
+                println!("  Newly Bound:     {}", res.bound);
+                println!("  Already Bound:   {}", res.already_bound);
+                println!("  Skipped Missing: {}", res.skipped_missing);
+                println!("  Errors:          {}", res.errors.len());
+                for err in res.errors.iter().take(20) {
+                    eprintln!("  ERR: {err}");
+                }
             }
         }
 

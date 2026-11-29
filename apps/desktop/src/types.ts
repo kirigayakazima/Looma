@@ -607,4 +607,84 @@ export interface AchievementToastPayload {
   source: string;
 }
 
+export type BangumiPrivacyMode = 'nsfw_private' | 'all_private' | 'all_public';
+export type BangumiConflictPolicy = 'conservative_merge' | 'prefer_remote' | 'prefer_local';
+export type BangumiSyncMode = 'bidirectional' | 'push_only' | 'pull_only';
+export type BangumiSyncActionKind =
+  | 'push_create'
+  | 'push_update'
+  | 'pull_create'
+  | 'pull_update'
+  | 'in_sync'
+  | 'skipped_unbound';
+
+export interface BangumiBoundCounts {
+  manga_bound: number;
+  manga_unbound: number;
+  game_bound: number;
+  game_unbound: number;
+  anime_bound: number;
+  anime_unbound: number;
+}
+
+export interface BangumiSyncStatus {
+  configured: boolean;
+  token_preview?: string | null;
+  user_id?: number | null;
+  username?: string | null;
+  nickname?: string | null;
+  privacy_mode: BangumiPrivacyMode;
+  conflict_policy: BangumiConflictPolicy;
+  sync_manga: boolean;
+  sync_games: boolean;
+  sync_anime: boolean;
+  last_synced_at?: string | null;
+  bound_counts: BangumiBoundCounts;
+  cached_nsfw_count: number;
+}
+
+export interface BangumiSyncItemPreview {
+  action: BangumiSyncActionKind;
+  work_type: string;
+  subject_id?: number | null;
+  work_id?: string | null;
+  title: string;
+  local_status?: string | null;
+  remote_status?: string | null;
+  local_progress?: number | null;
+  remote_progress?: number | null;
+  is_nsfw?: boolean | null;
+  will_be_private?: boolean | null;
+  reason: string;
+}
+
+export interface BangumiSyncPreview {
+  username: string;
+  nickname?: string | null;
+  privacy_mode: BangumiPrivacyMode;
+  conflict_policy: BangumiConflictPolicy;
+  push_create_count: number;
+  push_update_count: number;
+  pull_create_count: number;
+  pull_update_count: number;
+  in_sync_count: number;
+  skipped_unbound_count: number;
+  items: BangumiSyncItemPreview[];
+}
+
+export interface BangumiSyncExecutionResult {
+  mode: BangumiSyncMode;
+  pushed_created: number;
+  pushed_updated: number;
+  pulled_created: number;
+  pulled_updated: number;
+  in_sync: number;
+  skipped_unbound: number;
+  nsfw_private_count: number;
+  public_count: number;
+  errors: string[];
+  duration_ms: number;
+  synced_at: string;
+}
+
 
